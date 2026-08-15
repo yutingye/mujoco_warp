@@ -40,6 +40,7 @@ from mujoco_warp._src.types import MJ_MAX_EPAFACES
 from mujoco_warp._src.types import MJ_MAX_EPAHORIZON
 from mujoco_warp._src.types import MJ_MAXCONPAIR
 from mujoco_warp._src.types import MJ_MAXVAL
+from mujoco_warp._src.types import ConvexCcdLaunchConfig
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import GeomType
@@ -714,7 +715,6 @@ def ccd_hfield_kernel_builder(
 
 
 _CCD_OVERSUBSCRIBE_WAVES = 2
-_CCD_MIN_BLOCKS = 8
 
 
 @cache_kernel
@@ -726,9 +726,11 @@ def ccd_kernel_builder(
   use_multiccd: bool,
   geomgeomid: int,
   block_dim: int,
+  min_blocks_per_sm: int,
   warn_overflow: bool,
 ):
   """Kernel builder for non-heightfield CCD collisions (no hfield args)."""
+  ConvexCcdLaunchConfig(min_blocks_per_sm=min_blocks_per_sm).validate(block_dim)
 
   @wp.func
   def eval_ccd_write_contact(
@@ -952,7 +954,7 @@ def ccd_kernel_builder(
       )
 
   # runs convex collision on a set of geom pairs to recover contact info (non-heightfield)
-  @wp.kernel(module="unique", enable_backward=False, launch_bounds=(block_dim, _CCD_MIN_BLOCKS))
+  @wp.kernel(module="unique", enable_backward=False, launch_bounds=(block_dim, min_blocks_per_sm))
   def ccd_kernel(
     # Model:
     opt_ccd_tolerance: wp.array[float],
@@ -1036,6 +1038,9 @@ def ccd_kernel_builder(
     # Data out:
     overflow_out: wp.array[int],
   ):
+    # Warp 1.14 does not include kernel launch options in the module hash. This static expression is
+    # semantically inert, but salts code generation so each launch bound gets a distinct module.
+    wp.static(min_blocks_per_sm)
     tid = wp.tid()
     for collisionid in range(tid, ncollision_in[0], grid_stride_in):
       geoms = collision_pair_in[collisionid]
@@ -1143,10 +1148,20 @@ def ccd_kernel_builder(
   return ccd_kernel
 
 
-def _ccd_grid_size(kernel, naconmax: int, device) -> int:
+def _ccd_grid_size(
+  kernel,
+  naconmax: int,
+  device,
+  block_dim: int,
+  launch_config: ConvexCcdLaunchConfig,
+) -> int:
   # Grid-stride launch width for the CCD kernel: a few device waves, capped at the contact
   # capacity. The kernel strides over the actual candidate count, so we avoid launching one
   # (mostly idle) thread per naconmax slot.
+  launch_config.validate(block_dim)
+  if launch_config.fixed_grid_stride:
+    return launch_config.fixed_grid_stride
+
   if device.is_cpu:
     # Warp forces CPU block_dim to 1 and has no CUDA occupancy information.
     return naconmax
@@ -1345,9 +1360,16 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         use_multiccd,
         geomgeomid,
         m.block_dim.convex_ccd,
+        m.convex_ccd_launch.min_blocks_per_sm,
         bool(m.opt.warn_overflow),
       )
-      ccd_grid = _ccd_grid_size(ccd_k, d.naconmax, d.ncollision.device)
+      ccd_grid = _ccd_grid_size(
+        ccd_k,
+        d.naconmax,
+        d.ncollision.device,
+        m.block_dim.convex_ccd,
+        m.convex_ccd_launch,
+      )
       wp.launch(
         ccd_k,
         dim=ccd_grid,

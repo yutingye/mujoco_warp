@@ -116,6 +116,36 @@ class BlockDim:
   render: int = 64
 
 
+@dataclasses.dataclass
+class ConvexCcdLaunchConfig:
+  """Convex CCD kernel launch configuration.
+
+  Attributes:
+    min_blocks_per_sm: minimum resident blocks per streaming multiprocessor
+    fixed_grid_stride: fixed grid-stride launch width; 0 uses occupancy-derived sizing
+  """
+
+  min_blocks_per_sm: int = 8
+  fixed_grid_stride: int = 0
+
+  def __post_init__(self) -> None:
+    self.validate()
+
+  def validate(self, block_dim: Optional[int] = None) -> None:
+    """Validates the launch configuration, optionally against a block dimension."""
+    if isinstance(self.min_blocks_per_sm, bool) or not isinstance(self.min_blocks_per_sm, int) or self.min_blocks_per_sm <= 0:
+      raise ValueError(f"min_blocks_per_sm must be a positive integer, got {self.min_blocks_per_sm!r}")
+
+    if isinstance(self.fixed_grid_stride, bool) or not isinstance(self.fixed_grid_stride, int) or self.fixed_grid_stride < 0:
+      raise ValueError(f"fixed_grid_stride must be a non-negative integer, got {self.fixed_grid_stride!r}")
+
+    if block_dim is not None:
+      if isinstance(block_dim, bool) or not isinstance(block_dim, int) or block_dim <= 0:
+        raise ValueError(f"block_dim must be a positive integer, got {block_dim!r}")
+      if self.fixed_grid_stride and self.fixed_grid_stride % block_dim:
+        raise ValueError(f"fixed_grid_stride ({self.fixed_grid_stride}) must be divisible by block_dim ({block_dim})")
+
+
 class BroadphaseType(enum.IntEnum):
   """Type of broadphase algorithm.
 
@@ -1360,6 +1390,7 @@ class Model:
     has_3d_flex: whether the model contains 3D flexes
     max_flex_dim: maximum flex dimension in the model
     block_dim: block dim options
+    convex_ccd_launch: convex CCD kernel launch configuration
     body_tree: list of body ids by tree level
     body_branches: flattened body ids for all branches
     body_branch_start: start index in body_branches for each branch   (nbranch + 1,)
@@ -1842,6 +1873,7 @@ class Model:
   has_3d_flex: bool
   max_flex_dim: int
   block_dim: BlockDim
+  convex_ccd_launch: ConvexCcdLaunchConfig
   body_tree: tuple[wp.array[int], ...]
   body_branches: wp.array[int]
   body_branch_start: wp.array[int]
