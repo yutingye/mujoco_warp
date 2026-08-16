@@ -38,6 +38,27 @@ def _assert_eq(a, b, name):
   np.testing.assert_allclose(a, b, err_msg=err_msg, atol=tol, rtol=tol)
 
 
+def _reverse_subtree_com(body_parentid, body_mass, body_subtreemass, xipos):
+  """Computes the fixed float32 reverse-body subtree center of mass."""
+  body_parentid = np.asarray(body_parentid, dtype=np.int32)
+  body_mass = np.asarray(body_mass, dtype=np.float32)
+  body_subtreemass = np.asarray(body_subtreemass, dtype=np.float32)
+  xipos = np.asarray(xipos, dtype=np.float32)
+  result = np.empty_like(xipos)
+  for worldid in range(xipos.shape[0]):
+    massid = worldid % body_mass.shape[0]
+    subtreemassid = worldid % body_subtreemass.shape[0]
+    result[worldid] = np.float32(xipos[worldid] * body_mass[massid, :, None])
+    for bodyid in range(body_parentid.size - 1, 0, -1):
+      pid = body_parentid[bodyid]
+      result[worldid, pid] = np.float32(result[worldid, pid] + result[worldid, bodyid])
+    for bodyid in range(body_parentid.size):
+      mass = body_subtreemass[subtreemassid, bodyid]
+      if mass != 0.0:
+        result[worldid, bodyid] = np.float32(result[worldid, bodyid] / mass)
+  return result
+
+
 class SmoothTest(parameterized.TestCase):
   def test_mocap_kinematics(self):
     """Tests that mocap bodies and child bodies are correctly updated after mocap_pos changes.
@@ -158,15 +179,166 @@ class SmoothTest(parameterized.TestCase):
 
   def test_com_pos(self):
     """Tests com_pos."""
-    _, mjd, m, d = test_data.fixture("pendula.xml")
+    _, mjd, m, d = test_data.fixture("pendula.xml", nworld=2)
 
     for arr in (d.subtree_com, d.cinert, d.cdof):
       arr.fill_(wp.inf)
 
     mjw.com_pos(m, d)
-    _assert_eq(d.subtree_com.numpy()[0], mjd.subtree_com, "subtree_com")
-    _assert_eq(d.cinert.numpy()[0], mjd.cinert, "cinert")
-    _assert_eq(d.cdof.numpy()[0], mjd.cdof, "cdof")
+    first = tuple(arr.numpy().copy() for arr in (d.subtree_com, d.cinert, d.cdof))
+    expected = _reverse_subtree_com(
+      m.body_parentid.numpy(),
+      m.body_mass.numpy(),
+      m.body_subtreemass.numpy(),
+      d.xipos.numpy(),
+    )
+    np.testing.assert_array_equal(first[0], expected)
+
+    mjw.com_pos(m, d)
+    second = tuple(arr.numpy().copy() for arr in (d.subtree_com, d.cinert, d.cdof))
+    for first_value, second_value in zip(first, second):
+      np.testing.assert_array_equal(first_value, second_value)
+
+    for worldid in range(d.nworld):
+      _assert_eq(second[0][worldid], mjd.subtree_com, "subtree_com")
+      _assert_eq(second[1][worldid], mjd.cinert, "cinert")
+      _assert_eq(second[2][worldid], mjd.cdof, "cdof")
+
+  def test_com_pos_uses_fixed_reverse_order_for_wide_siblings(self):
+    """Tests exact reverse-body accumulation for five siblings."""
+    xml = """
+    <mujoco>
+      <worldbody>
+        <body name="root">
+          <freejoint/>
+          <geom type="sphere" size="0.1" mass="1"/>
+          <body name="child_0"><geom type="sphere" size="0.1" mass="1"/></body>
+          <body name="child_1"><geom type="sphere" size="0.1" mass="1"/></body>
+          <body name="child_2"><geom type="sphere" size="0.1" mass="1"/></body>
+          <body name="child_3"><geom type="sphere" size="0.1" mass="1"/></body>
+          <body name="child_4"><geom type="sphere" size="0.1" mass="1"/></body>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=4)
+    rootid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "root")
+    childids = [mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, f"child_{i}") for i in range(5)]
+    np.testing.assert_array_equal(mjm.body_parentid[childids], np.full(5, rootid))
+
+    xipos = np.zeros((d.nworld, m.nbody, 3), dtype=np.float32)
+    xipos[:, rootid, 0] = np.float32(1.0e8)
+    xipos[:, childids, 0] = np.array([1.0, 1.0, 1.0, -1.0e8, 8.0], dtype=np.float32)
+    xipos[:, :, 1] = np.arange(m.nbody, dtype=np.float32)
+    xipos[:, :, 2] = np.arange(m.nbody, dtype=np.float32) * np.float32(-0.25)
+    d.xipos.assign(xipos)
+
+    expected = _reverse_subtree_com(
+      m.body_parentid.numpy(),
+      m.body_mass.numpy(),
+      m.body_subtreemass.numpy(),
+      xipos,
+    )
+    forward_sum = np.float32(1.0e8)
+    for value in (1.0, 1.0, 1.0, -1.0e8, 8.0):
+      forward_sum = np.float32(forward_sum + np.float32(value))
+    self.assertNotEqual(expected[0, rootid, 0], forward_sum / np.float32(6.0))
+
+    repeats = []
+    for _ in range(4):
+      d.subtree_com.fill_(wp.inf)
+      mjw.com_pos(m, d)
+      repeats.append(d.subtree_com.numpy().copy())
+    np.testing.assert_array_equal(repeats[0], expected)
+    for repeat in repeats[1:]:
+      np.testing.assert_array_equal(repeat, repeats[0])
+
+  def test_com_pos_handles_deep_multi_root_fixed_massless_shared_mass(self):
+    """Tests fixed-order accumulation across rigid tree shapes and worlds."""
+    xml = """
+    <mujoco>
+      <worldbody>
+        <body name="root_a">
+          <freejoint/>
+          <geom type="sphere" size="0.1" mass="2"/>
+          <body name="massless_mid">
+            <body name="deep_1">
+              <joint type="hinge"/>
+              <geom type="sphere" size="0.1" mass="3"/>
+              <body name="deep_2">
+                <joint type="hinge"/>
+                <geom type="sphere" size="0.1" mass="4"/>
+              </body>
+            </body>
+          </body>
+          <body name="root_a_sibling">
+            <joint type="hinge"/>
+            <geom type="sphere" size="0.1" mass="5"/>
+          </body>
+        </body>
+        <body name="root_b" pos="1 0 0">
+          <freejoint/>
+          <geom type="sphere" size="0.1" mass="6"/>
+          <body name="root_b_child">
+            <joint type="hinge"/>
+            <geom type="sphere" size="0.1" mass="7"/>
+          </body>
+        </body>
+        <body name="fixed_root" pos="2 0 0">
+          <geom type="sphere" size="0.1" mass="8"/>
+          <body name="fixed_massless">
+            <body name="fixed_child">
+              <geom type="sphere" size="0.1" mass="9"/>
+            </body>
+          </body>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=3)
+    self.assertEqual(m.body_mass.shape[0], 1)
+    self.assertEqual(m.body_subtreemass.shape[0], 1)
+    np.testing.assert_array_less(m.body_parentid.numpy()[1:], np.arange(1, m.nbody, dtype=np.int32))
+    massless_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "massless_mid")
+    fixed_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "fixed_root")
+    self.assertEqual(mjm.body_mass[massless_id], 0.0)
+    self.assertGreater(mjm.body_subtreemass[massless_id], 0.0)
+    self.assertEqual(mjm.body_dofnum[fixed_id], 0)
+
+    xipos = d.xipos.numpy().copy()
+    for worldid in range(d.nworld):
+      xipos[worldid, 1:, 0] += np.float32(worldid * 0.25)
+      xipos[worldid, 1:, 2] -= np.float32(worldid * 0.5)
+    d.xipos.assign(xipos)
+    expected = _reverse_subtree_com(
+      m.body_parentid.numpy(),
+      m.body_mass.numpy(),
+      m.body_subtreemass.numpy(),
+      xipos,
+    )
+
+    mjw.com_pos(m, d)
+    first = d.subtree_com.numpy().copy()
+    np.testing.assert_array_equal(first, expected)
+    mjw.com_pos(m, d)
+    np.testing.assert_array_equal(d.subtree_com.numpy(), first)
+
+  def test_com_pos_rejects_flex_before_mutation(self):
+    """Tests that the fixed-order rigid-only implementation rejects flex."""
+    xml = """
+    <mujoco>
+      <worldbody>
+        <flexcomp name="rope" type="grid" count="5 1 1" spacing="0.1 0.1 0.1" dim="1" mass="1"/>
+      </worldbody>
+    </mujoco>
+    """
+    _, _, m, d = test_data.fixture(xml=xml)
+    self.assertEqual(m.nflex, 1)
+    d.subtree_com.fill_(wp.inf)
+    before = d.subtree_com.numpy().copy()
+    with self.assertRaisesRegex(ValueError, "does not support flex"):
+      mjw.com_pos(m, d)
+    np.testing.assert_array_equal(d.subtree_com.numpy(), before)
 
   def test_camlight(self):
     """Tests camlight."""

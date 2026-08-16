@@ -699,19 +699,17 @@ def _subtree_com_init(
 @wp.kernel
 def _subtree_com_acc(
   # Model:
+  nbody: int,
   body_parentid: wp.array[int],
   # Data in:
   subtree_com_in: wp.array2d[wp.vec3],
-  # In:
-  body_tree_: wp.array[int],
   # Data out:
   subtree_com_out: wp.array2d[wp.vec3],
 ):
-  worldid, nodeid = wp.tid()
-  bodyid = body_tree_[nodeid]
-  pid = body_parentid[bodyid]
-  if bodyid != 0:
-    wp.atomic_add(subtree_com_out, worldid, pid, subtree_com_in[worldid, bodyid])
+  worldid = wp.tid()
+  for bodyid in range(nbody - 1, 0, -1):
+    pid = body_parentid[bodyid]
+    subtree_com_out[worldid, pid] = subtree_com_in[worldid, pid] + subtree_com_in[worldid, bodyid]
 
 
 @wp.kernel
@@ -829,16 +827,12 @@ def com_pos(m: Model, d: Data):
   mass-weighted positions up the kinematic tree, divides by total mass, and computes composite
   inertias and motion degrees of freedom in the subtree CoM frame.
   """
+  if m.nflex != 0:
+    raise ValueError("Fixed-order subtree center-of-mass accumulation does not support flex.")
+
   wp.launch(_subtree_com_init, dim=(d.nworld, m.nbody), inputs=[m.body_mass, d.xipos], outputs=[d.subtree_com])
 
-  for i in reversed(range(len(m.body_tree))):
-    body_tree = m.body_tree[i]
-    wp.launch(
-      _subtree_com_acc,
-      dim=(d.nworld, body_tree.size),
-      inputs=[m.body_parentid, d.subtree_com, body_tree],
-      outputs=[d.subtree_com],
-    )
+  wp.launch(_subtree_com_acc, dim=d.nworld, inputs=[m.nbody, m.body_parentid, d.subtree_com], outputs=[d.subtree_com])
 
   wp.launch(_subtree_div, dim=(d.nworld, m.nbody), inputs=[m.body_subtreemass, d.subtree_com], outputs=[d.subtree_com])
   wp.launch(
