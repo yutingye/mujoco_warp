@@ -32,6 +32,8 @@ from mujoco_warp._src.constraint_allocation import CONTACT_ALLOCATION_MODE_ENV
 from mujoco_warp._src.constraint_allocation import ContactAllocationMode
 from mujoco_warp._src.constraint_allocation import allocate_rigid_contact_constraints
 from mujoco_warp._src.constraint_allocation import configured_contact_allocation_mode
+from mujoco_warp._src.constraint_allocation import prepare_rigid_contact_allocation_context
+from mujoco_warp._src.constraint_allocation import require_rigid_contact_allocation_context
 from mujoco_warp._src.constraint_allocation import validate_rigid_contact_allocation_envelope
 from mujoco_warp._src.types import ContactType
 
@@ -68,6 +70,7 @@ def _fixture():
     njmax=njmax,
     njmax_nnz=njmax_nnz,
     naconmax=naconmax,
+    nacon=_array([naconmax]),
     nefc=_array([2, 1]),
     overflow=_array([0, 0]),
     contact=contact,
@@ -99,7 +102,7 @@ def _contact_order(m, d):
     nflex=m.nflex,
     has_sdf_geom=m.has_sdf_geom,
     contact_callback=m.callback.contactfilter,
-    nacon=_array([d.naconmax]),
+    nacon=d.nacon,
     contact_geom=d.contact.geom,
     contact_worldid=d.contact.worldid,
     contact_geomcollisionid=d.contact.geomcollisionid,
@@ -121,12 +124,14 @@ class ConstraintAllocationTest(absltest.TestCase):
         </worldbody>
       </mujoco>
     """
-    _, _, m, d = test_data.fixture(xml=xml, nworld=2)
-
     with mock.patch.dict(
       os.environ,
       {CONTACT_ALLOCATION_MODE_ENV: ContactAllocationMode.REQUIRED.value},
     ):
+      _, _, m, d = test_data.fixture(xml=xml, nworld=2)
+      prepare_rigid_contact_allocation_context(m, d)
+      context = require_rigid_contact_allocation_context(d)
+      permutation_ptr = context.contact_order.permutation.ptr
       mjw.fwd_position(m, d)
     wp.synchronize()
 
@@ -135,6 +140,19 @@ class ConstraintAllocationTest(absltest.TestCase):
     np.testing.assert_array_equal(d.overflow.numpy(), [0, 0])
     np.testing.assert_array_equal(d.contact.worldid.numpy()[:2], [0, 1])
     np.testing.assert_array_equal(d.contact.geomcollisionid.numpy()[:2], [0, 0])
+    self.assertEqual(
+      require_rigid_contact_allocation_context(d).contact_order.permutation.ptr,
+      permutation_ptr,
+    )
+
+  def test_preparation_validates_full_model_before_attaching_context(self):
+    m, d = _fixture()
+    m.is_sparse = False
+
+    with self.assertRaisesRegex(ValueError, "requires a sparse Jacobian"):
+      prepare_rigid_contact_allocation_context(m, d)
+    with self.assertRaisesRegex(ValueError, "persistent context prepared"):
+      require_rigid_contact_allocation_context(d)
 
   def test_mode_defaults_off_and_rejects_unknown_value(self):
     with mock.patch.dict(os.environ, {}, clear=True):
@@ -190,16 +208,17 @@ class ConstraintAllocationTest(absltest.TestCase):
     efc_nnz = _array([5, 9])
     d.nefc = _array([2, 4])
     d.efc.jtdaj_nblock = _array([1, 3])
+    d.nacon = _array([2])
+    d.contact.dist = _array([-0.1, -0.3, -0.2], dtype=float)
+    d.contact.geom = _array([(0, 1), (0, 1), (2, 3)], dtype=wp.vec2i)
+    d.contact.geomcollisionid = _array([1, 0, 0])
+    d.contact.worldid = _array([0, 0, 1])
 
     allocate_rigid_contact_constraints(
       m,
       d,
       efc_nnz,
-      contact_order=dataclasses.replace(
-        _contact_order(m, d),
-        world_counts=_array([2, 0]),
-        world_offsets=_array([0, 2, 2]),
-      ),
+      contact_order=_contact_order(m, d),
     )
     wp.synchronize()
 
@@ -387,6 +406,70 @@ class ConstraintAllocationTest(absltest.TestCase):
     np.testing.assert_array_equal(d.nefc.numpy(), [2, 1])
     np.testing.assert_array_equal(efc_nnz.numpy(), [5, 0])
     np.testing.assert_array_equal(d.efc.jtdaj_nblock.numpy(), [1, 0])
+    np.testing.assert_array_equal(d.contact.efc_address.numpy(), -1)
+    np.testing.assert_array_equal(
+      d.overflow.numpy(),
+      [int(types.OverflowType.NARROWPHASE)] * 2,
+    )
+
+  def test_invalid_device_metadata_fails_before_allocation(self):
+    cases = (
+      ("segment", {"world_counts": _array([3, 1]), "world_offsets": _array([1, 4, 4])}),
+      ("permutation", {"permutation": _array([0, 2, 99])}),
+      ("prefix", {"world_counts": _array([2, 1]), "world_offsets": _array([0, 1, 3])}),
+      ("cross_world", {"permutation": _array([1, 0, 2])}),
+    )
+    for name, replacements in cases:
+      with self.subTest(name=name):
+        m, d = _fixture()
+        efc_nnz = _array([5, 0])
+        d.contact.efc_address.fill_(7)
+        invalid = dataclasses.replace(_contact_order(m, d), **replacements)
+
+        allocate_rigid_contact_constraints(m, d, efc_nnz, contact_order=invalid)
+        wp.synchronize()
+
+        self.assertTrue(int(invalid.status.numpy()[0]) & int(contact_order_lib.ContactOrderStatus.INVALID_SLOT))
+        np.testing.assert_array_equal(d.nefc.numpy(), [2, 1])
+        np.testing.assert_array_equal(efc_nnz.numpy(), [5, 0])
+        np.testing.assert_array_equal(d.contact.efc_address.numpy(), -1)
+        np.testing.assert_array_equal(
+          d.overflow.numpy(),
+          [int(types.OverflowType.NARROWPHASE)] * 2,
+        )
+
+  def test_inactive_contact_index_fails_and_clears_only_active_prefix(self):
+    m, d = _fixture()
+    d.nacon = _array([2])
+    d.contact.efc_address.fill_(7)
+    efc_nnz = _array([5, 0])
+    invalid = dataclasses.replace(
+      _contact_order(m, d),
+      permutation=_array([0, 2, 1]),
+    )
+
+    allocate_rigid_contact_constraints(m, d, efc_nnz, contact_order=invalid)
+    wp.synchronize()
+
+    self.assertTrue(int(invalid.status.numpy()[0]) & int(contact_order_lib.ContactOrderStatus.INVALID_SLOT))
+    np.testing.assert_array_equal(d.contact.efc_address.numpy()[:2], -1)
+    np.testing.assert_array_equal(d.contact.efc_address.numpy()[2], 7)
+    np.testing.assert_array_equal(
+      d.overflow.numpy(),
+      [int(types.OverflowType.NARROWPHASE)] * 2,
+    )
+
+  def test_contact_dimension_larger_than_address_width_fails_closed(self):
+    m, d = _fixture()
+    efc_nnz = _array([5, 0])
+    d.contact.dim = _array([7, 3, 3])
+    d.contact.efc_address.fill_(7)
+    order = _contact_order(m, d)
+
+    allocate_rigid_contact_constraints(m, d, efc_nnz, contact_order=order)
+    wp.synchronize()
+
+    self.assertTrue(int(order.status.numpy()[0]) & int(contact_order_lib.ContactOrderStatus.INVALID_SLOT))
     np.testing.assert_array_equal(d.contact.efc_address.numpy(), -1)
     np.testing.assert_array_equal(
       d.overflow.numpy(),

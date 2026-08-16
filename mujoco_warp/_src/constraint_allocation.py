@@ -15,6 +15,7 @@
 
 """Deterministic allocation of rigid contact constraint storage."""
 
+import dataclasses
 import enum
 import os
 
@@ -30,7 +31,9 @@ from mujoco_warp._src.warp_util import event_scope
 wp.set_module_options({"enable_backward": False})
 
 _CONTACT_ORDER_VALID = int(contact_order_lib.ContactOrderStatus.VALID)
+_CONTACT_ORDER_INVALID_SLOT = int(contact_order_lib.ContactOrderStatus.INVALID_SLOT)
 CONTACT_ALLOCATION_MODE_ENV = "MUJOCO_WARP_DETERMINISTIC_CONTACT_ALLOCATION"
+_CONTEXT_ATTRIBUTE = "_deterministic_contact_allocation_context"
 
 
 class ContactAllocationMode(enum.Enum):
@@ -38,6 +41,13 @@ class ContactAllocationMode(enum.Enum):
 
   OFF = "off"
   REQUIRED = "required"
+
+
+@dataclasses.dataclass(frozen=True)
+class ConstraintAllocationContext:
+  """Persistent graph-safe workspace owned by one Data instance."""
+
+  contact_order: contact_order_lib.ContactOrderContext
 
 
 def configured_contact_allocation_mode() -> ContactAllocationMode:
@@ -48,6 +58,57 @@ def configured_contact_allocation_mode() -> ContactAllocationMode:
   except ValueError as error:
     expected = ", ".join(mode.value for mode in ContactAllocationMode)
     raise ValueError(f"{CONTACT_ALLOCATION_MODE_ENV}={value!r} is invalid; expected one of: {expected}") from error
+
+
+def prepare_rigid_contact_allocation_context(
+  m: types.Model,
+  d: types.Data,
+) -> ConstraintAllocationContext:
+  """Validates the model and attaches buffers before CUDA graph capture."""
+  validate_rigid_contact_allocation_envelope(m)
+  domain = contact_order_lib.validate_contact_order_envelope(
+    nworld=d.nworld,
+    ngeom=m.ngeom,
+    naconmax=d.naconmax,
+    nflex=m.nflex,
+    has_sdf_geom=m.has_sdf_geom,
+    contact_callback=m.callback.contactfilter,
+  )
+  existing = getattr(d, _CONTEXT_ATTRIBUTE, None)
+  if existing is not None:
+    if not isinstance(existing, ConstraintAllocationContext):
+      raise TypeError(f"{_CONTEXT_ATTRIBUTE} has unexpected type {type(existing).__name__}")
+    if existing.contact_order.domain != domain:
+      raise ValueError("Existing deterministic contact-allocation context has a different domain.")
+    contact_order_lib.require_contact_order_stream(existing.contact_order)
+    if not existing.contact_order.prepared:
+      contact_order_lib.prepare_contact_order_context(existing.contact_order)
+    return existing
+  context = ConstraintAllocationContext(
+    contact_order=contact_order_lib.create_contact_order_context(
+      nworld=domain.nworld,
+      ngeom=domain.ngeom,
+      naconmax=domain.capacity,
+      nflex=m.nflex,
+      has_sdf_geom=m.has_sdf_geom,
+      contact_callback=m.callback.contactfilter,
+      device=d.nefc.device,
+    )
+  )
+  contact_order_lib.prepare_contact_order_context(context.contact_order)
+  setattr(d, _CONTEXT_ATTRIBUTE, context)
+  return context
+
+
+def require_rigid_contact_allocation_context(d: types.Data) -> ConstraintAllocationContext:
+  """Returns the preallocated context or rejects graph-unsafe lazy allocation."""
+  context = getattr(d, _CONTEXT_ATTRIBUTE, None)
+  if not isinstance(context, ConstraintAllocationContext):
+    raise ValueError("Deterministic contact allocation requires a persistent context prepared before graph capture.")
+  contact_order_lib.require_contact_order_stream(context.contact_order)
+  if not context.contact_order.prepared:
+    raise ValueError("Deterministic contact-allocation context was not prepared before use.")
+  return context
 
 
 @cache_kernel
@@ -63,6 +124,7 @@ def _allocate_rigid_contacts():
     # Data in:
     njmax_in: int,
     njmax_nnz_in: int,
+    nacon_in: wp.array[int],
     # In:
     contact_order_status_in: wp.array[int],
     contact_order_in: wp.array[int],
@@ -90,8 +152,12 @@ def _allocate_rigid_contacts():
     if contact_order_status_in[0] != _CONTACT_ORDER_VALID:
       overflow_out[worldid] = overflow_out[worldid] | OverflowType.NARROWPHASE
       if worldid == 0:
+        active_contact_count = wp.max(
+          0,
+          wp.min(nacon_in[0], contact_efc_address_out.shape[0]),
+        )
         conid = int(0)
-        while conid < contact_efc_address_out.shape[0]:
+        while conid < active_contact_count:
           dimid = int(0)
           while dimid < contact_efc_address_out.shape[1]:
             contact_efc_address_out[conid, dimid] = -1
@@ -174,6 +240,60 @@ def _allocate_rigid_contacts():
   return kernel
 
 
+@wp.kernel
+def _validate_contact_allocation_metadata(
+  # Data in:
+  contact_worldid_in: wp.array[int],
+  nacon_in: wp.array[int],
+  # In:
+  contact_capacity: int,
+  contact_address_width: int,
+  contact_order_in: wp.array[int],
+  world_contact_offset_in: wp.array[int],
+  world_contact_count_in: wp.array[int],
+  condim_in: wp.array[int],
+  # Out:
+  contact_order_status_out: wp.array[int],
+):
+  worldid = wp.tid()
+  active_contact_count = nacon_in[0]
+  if active_contact_count < 0 or active_contact_count > contact_capacity:
+    wp.atomic_or(contact_order_status_out, 0, _CONTACT_ORDER_INVALID_SLOT)
+    return
+
+  contact_offset = world_contact_offset_in[worldid]
+  contact_count = world_contact_count_in[worldid]
+  expected_offset = int(0)
+  if worldid > 0:
+    expected_offset = world_contact_offset_in[worldid - 1] + world_contact_count_in[worldid - 1]
+  if contact_offset != expected_offset or contact_count < 0 or contact_offset + contact_count > active_contact_count:
+    wp.atomic_or(contact_order_status_out, 0, _CONTACT_ORDER_INVALID_SLOT)
+    return
+  if worldid == world_contact_count_in.shape[0] - 1:
+    if contact_offset + contact_count != active_contact_count:
+      wp.atomic_or(contact_order_status_out, 0, _CONTACT_ORDER_INVALID_SLOT)
+      return
+    if world_contact_offset_in[worldid + 1] != active_contact_count:
+      wp.atomic_or(contact_order_status_out, 0, _CONTACT_ORDER_INVALID_SLOT)
+      return
+
+  local_contact = int(0)
+  while local_contact < contact_count:
+    conid = contact_order_in[contact_offset + local_contact]
+    if conid < 0 or conid >= active_contact_count:
+      wp.atomic_or(contact_order_status_out, 0, _CONTACT_ORDER_INVALID_SLOT)
+      return
+    if contact_worldid_in[conid] != worldid:
+      wp.atomic_or(contact_order_status_out, 0, _CONTACT_ORDER_INVALID_SLOT)
+      return
+    condim = condim_in[conid]
+    ndim = wp.where(condim == 1, 1, 2 * (condim - 1))
+    if condim < 1 or ndim > contact_address_width:
+      wp.atomic_or(contact_order_status_out, 0, _CONTACT_ORDER_INVALID_SLOT)
+      return
+    local_contact += 1
+
+
 def validate_rigid_contact_allocation_envelope(m: types.Model) -> None:
   """Reject model envelopes not covered by the causal allocation canary."""
   if m.nflex:
@@ -225,6 +345,23 @@ def allocate_rigid_contact_constraints(
     raise ValueError("Contact allocation arrays must share the Data device.")
 
   wp.launch(
+    _validate_contact_allocation_metadata,
+    dim=d.nworld,
+    inputs=[
+      d.contact.worldid,
+      d.nacon,
+      d.naconmax,
+      d.contact.efc_address.shape[1],
+      contact_order.permutation,
+      contact_order.world_offsets,
+      contact_order.world_counts,
+      d.contact.dim,
+    ],
+    outputs=[contact_order.status],
+    device=d.nefc.device,
+  )
+
+  wp.launch(
     _allocate_rigid_contacts(),
     dim=d.nworld,
     inputs=[
@@ -235,6 +372,7 @@ def allocate_rigid_contact_constraints(
       m.geom_bodyid,
       d.njmax,
       d.njmax_nnz,
+      d.nacon,
       contact_order.status,
       contact_order.permutation,
       contact_order.world_offsets,

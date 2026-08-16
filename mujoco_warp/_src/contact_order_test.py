@@ -16,6 +16,8 @@
 """Tests for canonical logical raw-contact ordering."""
 
 import dataclasses
+from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import warp as wp
@@ -39,6 +41,7 @@ def _build_order(
   ngeom: int,
   capacity: int,
   nacon: int | None = None,
+  context: contact_order.ContactOrderContext | None = None,
 ) -> contact_order.ContactOrder:
   if len(rows) > capacity:
     raise ValueError("test rows exceed capacity")
@@ -57,6 +60,7 @@ def _build_order(
     contact_worldid=wp.array([row[0] for row in padded], dtype=wp.int32, device="cpu"),
     contact_geomcollisionid=wp.array([row[3] for row in padded], dtype=wp.int32, device="cpu"),
     contact_type=wp.array([row[4] for row in padded], dtype=wp.int32, device="cpu"),
+    context=context,
   )
 
 
@@ -68,6 +72,103 @@ def _ordered_active_keys(order: contact_order.ContactOrder, rows: list[_Row]) ->
 
 class ContactOrderTest(parameterized.TestCase):
   """Validates canonical ordering and fail-closed status reporting."""
+
+  def test_prepares_cuda_workspace_on_bound_stream(self):
+    device = SimpleNamespace(is_cuda=True)
+    stream = SimpleNamespace(cuda_stream=123, is_capturing=False)
+    sort_keys = mock.MagicMock(device=device)
+    sort_values = mock.MagicMock(device=device)
+    permutation = SimpleNamespace(device=device)
+    world_counts = mock.MagicMock(device=device)
+    world_offsets = mock.MagicMock(device=device)
+    status = mock.MagicMock(device=device)
+    context = contact_order.ContactOrderContext(
+      domain=contact_order.validate_contact_order_envelope(
+        nworld=2,
+        ngeom=4,
+        naconmax=7,
+        nflex=0,
+        has_sdf_geom=False,
+        contact_callback=None,
+      ),
+      sort_keys=sort_keys,
+      sort_values=sort_values,
+      permutation=permutation,
+      world_counts=world_counts,
+      world_offsets=world_offsets,
+      status=status,
+      sort_scratch_bytes=168,
+      stream=stream,
+      stream_handle=123,
+    )
+
+    with (
+      mock.patch.object(wp, "get_stream", return_value=stream),
+      mock.patch.object(wp.utils, "radix_sort_pairs") as radix_sort_pairs,
+      mock.patch.object(wp.utils, "array_scan") as array_scan,
+      mock.patch.object(wp, "synchronize_stream") as synchronize_stream,
+    ):
+      contact_order.prepare_contact_order_context(context)
+
+    radix_sort_pairs.assert_called_once_with(sort_keys, sort_values, 7)
+    sort_keys.fill_.assert_called_once_with(context.domain.inactive_key)
+    sort_values.zero_.assert_called_once_with()
+    array_scan.assert_called_once_with(world_counts, world_offsets.__getitem__.return_value, inclusive=True)
+    self.assertEqual(synchronize_stream.call_args_list, [mock.call(stream), mock.call(stream)])
+    self.assertEqual(world_counts.zero_.call_count, 2)
+    world_offsets.zero_.assert_called_once_with()
+    status.zero_.assert_called_once_with()
+    self.assertTrue(context.prepared)
+
+  def test_rejects_cuda_workspace_on_different_stream(self):
+    device = SimpleNamespace(is_cuda=True)
+    context = SimpleNamespace(
+      permutation=SimpleNamespace(device=device),
+      stream=SimpleNamespace(cuda_stream=123),
+      stream_handle=123,
+    )
+    with (
+      mock.patch.object(wp, "get_stream", return_value=SimpleNamespace(cuda_stream=456)),
+      self.assertRaisesRegex(ValueError, "context stream changed"),
+    ):
+      contact_order.require_contact_order_stream(context)
+
+  def test_reuses_persistent_context_storage(self):
+    rows = [(0, 0, 1, 1, 1), (1, 2, 3, 0, 3)]
+    context = contact_order.create_contact_order_context(
+      nworld=2,
+      ngeom=4,
+      naconmax=5,
+      nflex=0,
+      has_sdf_geom=False,
+      contact_callback=None,
+      device="cpu",
+    )
+
+    first = _build_order(rows, nworld=2, ngeom=4, capacity=5, context=context)
+    second = _build_order(list(reversed(rows)), nworld=2, ngeom=4, capacity=5, context=context)
+    wp.synchronize()
+
+    self.assertEqual(first.permutation.ptr, context.permutation.ptr)
+    self.assertEqual(second.permutation.ptr, context.permutation.ptr)
+    self.assertEqual(second.status.ptr, context.status.ptr)
+    self.assertEqual(_ordered_active_keys(second, list(reversed(rows))), sorted(_canonical_key(row) for row in rows))
+
+  def test_rejects_malformed_context_storage_before_launch(self):
+    rows = [(0, 0, 1, 1, 1)]
+    context = contact_order.create_contact_order_context(
+      nworld=1,
+      ngeom=2,
+      naconmax=3,
+      nflex=0,
+      has_sdf_geom=False,
+      contact_callback=None,
+      device="cpu",
+    )
+    context.permutation = wp.empty(2, dtype=wp.int32, device="cpu")
+
+    with self.assertRaisesRegex(ValueError, "context.permutation must have size 3"):
+      _build_order(rows, nworld=1, ngeom=2, capacity=3, context=context)
 
   def test_shuffled_raw_order_produces_exact_permutation(self):
     rows = [

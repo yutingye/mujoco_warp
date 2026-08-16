@@ -60,6 +60,30 @@ class ContactKeyDomain:
   inactive_key: int
 
 
+@dataclasses.dataclass
+class ContactOrderContext:
+  """Reusable sort and result storage owned by one Data instance.
+
+  CUDA contexts are bound to the stream that owns Warp's hidden radix-sort
+  workspace.  ``prepared`` becomes true only after that workspace and the scan
+  path have been exercised and synchronized outside graph capture.  The
+  rigid-only envelope has no other radix sort; callers must keep this Data as
+  the only sort owner on the stream while captured graphs remain live.
+  """
+
+  domain: ContactKeyDomain
+  sort_keys: wp.array
+  sort_values: wp.array
+  permutation: wp.array
+  world_counts: wp.array
+  world_offsets: wp.array
+  status: wp.array
+  sort_scratch_bytes: int
+  stream: object | None
+  stream_handle: int | None
+  prepared: bool = False
+
+
 @dataclasses.dataclass(frozen=True)
 class ContactOrder:
   """Immutable per-substep canonical ordering metadata.
@@ -258,6 +282,88 @@ def _validate_contact_array(name: str, value: wp.array, dtype: type, capacity: i
   return value.size
 
 
+def create_contact_order_context(
+  *,
+  nworld: int,
+  ngeom: int,
+  naconmax: int,
+  nflex: int,
+  has_sdf_geom: bool,
+  contact_callback: object | None,
+  device: wp.DeviceLike = None,
+) -> ContactOrderContext:
+  """Allocates persistent storage for canonical contact ordering."""
+  domain = validate_contact_order_envelope(
+    nworld=nworld,
+    ngeom=ngeom,
+    naconmax=naconmax,
+    nflex=nflex,
+    has_sdf_geom=has_sdf_geom,
+    contact_callback=contact_callback,
+  )
+  resolved_device = wp.get_device(device)
+  stream = None
+  stream_handle = None
+  if resolved_device.is_cuda:
+    stream = wp.get_stream(resolved_device)
+    if stream.is_capturing:
+      raise ValueError("contact-order context must be created before CUDA graph capture")
+    stream_handle = int(stream.cuda_stream or 0)
+
+  sort_scratch_bytes = 2 * domain.capacity * (wp.types.type_size_in_bytes(wp.int64) + wp.types.type_size_in_bytes(wp.int32))
+  return ContactOrderContext(
+    domain=domain,
+    sort_keys=wp.empty(2 * domain.capacity, dtype=wp.int64, device=resolved_device),
+    sort_values=wp.empty(2 * domain.capacity, dtype=wp.int32, device=resolved_device),
+    permutation=wp.empty(domain.capacity, dtype=wp.int32, device=resolved_device),
+    world_counts=wp.zeros(domain.nworld, dtype=wp.int32, device=resolved_device),
+    world_offsets=wp.zeros(domain.nworld + 1, dtype=wp.int32, device=resolved_device),
+    status=wp.zeros(1, dtype=wp.int32, device=resolved_device),
+    sort_scratch_bytes=sort_scratch_bytes,
+    stream=stream,
+    stream_handle=stream_handle,
+    prepared=not resolved_device.is_cuda,
+  )
+
+
+def require_contact_order_stream(context: ContactOrderContext) -> None:
+  """Rejects CUDA use on a stream other than the preallocated owner."""
+  device = context.permutation.device
+  if not device.is_cuda:
+    return
+  current = wp.get_stream(device)
+  current_handle = int(current.cuda_stream or 0)
+  if context.stream is None or int(context.stream.cuda_stream or 0) != context.stream_handle:
+    raise ValueError("contact-order context does not retain its prepared CUDA stream")
+  if context.stream_handle != current_handle:
+    raise ValueError(f"contact-order context stream changed: prepared={context.stream_handle}, current={current_handle}")
+
+
+def prepare_contact_order_context(context: ContactOrderContext) -> None:
+  """Reserves stream-local sort/scan workspaces before CUDA graph capture."""
+  device = context.permutation.device
+  if not device.is_cuda:
+    context.prepared = True
+    return
+
+  require_contact_order_stream(context)
+  stream = wp.get_stream(device)
+  if stream.is_capturing:
+    raise ValueError("contact-order context must be prepared before CUDA graph capture")
+  if context.domain.capacity > 0:
+    context.sort_keys.fill_(context.domain.inactive_key)
+    context.sort_values.zero_()
+    wp.utils.radix_sort_pairs(context.sort_keys, context.sort_values, context.domain.capacity)
+  context.world_counts.zero_()
+  wp.utils.array_scan(context.world_counts, context.world_offsets[1:], inclusive=True)
+  wp.synchronize_stream(stream)
+  context.world_counts.zero_()
+  context.world_offsets.zero_()
+  context.status.zero_()
+  wp.synchronize_stream(stream)
+  context.prepared = True
+
+
 def build_contact_order(
   *,
   nworld: int,
@@ -270,6 +376,7 @@ def build_contact_order(
   contact_worldid: wp.array,
   contact_geomcollisionid: wp.array,
   contact_type: wp.array,
+  context: ContactOrderContext | None = None,
 ) -> ContactOrder:
   """Builds a canonical permutation without mutating physical contacts."""
   capacity = _validate_contact_array("contact_geom", contact_geom, wp.vec2i)
@@ -299,18 +406,45 @@ def build_contact_order(
     has_sdf_geom=has_sdf_geom,
     contact_callback=contact_callback,
   )
+  if context is None:
+    context = create_contact_order_context(
+      nworld=domain.nworld,
+      ngeom=domain.ngeom,
+      naconmax=domain.capacity,
+      nflex=nflex,
+      has_sdf_geom=has_sdf_geom,
+      contact_callback=contact_callback,
+      device=device,
+    )
+    prepare_contact_order_context(context)
+  elif context.domain != domain:
+    raise ValueError(f"contact-order context domain changed: expected {domain!r}, got {context.domain!r}")
+  require_contact_order_stream(context)
+  if not context.prepared:
+    raise ValueError("contact-order context must be prepared before use")
+  _validate_contact_array("context.sort_keys", context.sort_keys, wp.int64, 2 * capacity)
+  _validate_contact_array("context.sort_values", context.sort_values, wp.int32, 2 * capacity)
+  _validate_contact_array("context.permutation", context.permutation, wp.int32, capacity)
+  _validate_contact_array("context.world_counts", context.world_counts, wp.int32, domain.nworld)
+  _validate_contact_array("context.world_offsets", context.world_offsets, wp.int32, domain.nworld + 1)
+  _validate_contact_array("context.status", context.status, wp.int32, 1)
+  for name, value in (
+    ("sort_keys", context.sort_keys),
+    ("sort_values", context.sort_values),
+    ("permutation", context.permutation),
+    ("world_counts", context.world_counts),
+    ("world_offsets", context.world_offsets),
+    ("status", context.status),
+  ):
+    if value.device != device:
+      raise ValueError(f"contact-order context {name} must be on device {device}, got {value.device}")
 
-  permutation = wp.empty(capacity, dtype=wp.int32, device=device)
-  world_counts = wp.zeros(domain.nworld, dtype=wp.int32, device=device)
-  world_offsets = wp.zeros(domain.nworld + 1, dtype=wp.int32, device=device)
-  status = wp.zeros(1, dtype=wp.int32, device=device)
+  context.world_counts.zero_()
+  context.world_offsets.zero_()
+  context.status.zero_()
+  wp.launch(_validate_contact_count, dim=1, inputs=[nacon, capacity], outputs=[context.status], device=device)
 
-  wp.launch(_validate_contact_count, dim=1, inputs=[nacon, capacity], outputs=[status], device=device)
-
-  sort_scratch_bytes = 2 * capacity * (wp.types.type_size_in_bytes(wp.int64) + wp.types.type_size_in_bytes(wp.int32))
   if capacity > 0:
-    sort_keys = wp.empty(2 * capacity, dtype=wp.int64, device=device)
-    sort_values = wp.empty(2 * capacity, dtype=wp.int32, device=device)
     wp.launch(
       _build_contact_keys,
       dim=capacity,
@@ -324,25 +458,25 @@ def build_contact_order(
         contact_geomcollisionid,
         contact_type,
       ],
-      outputs=[sort_keys, sort_values, status],
+      outputs=[context.sort_keys, context.sort_values, context.status],
       device=device,
     )
-    wp.utils.radix_sort_pairs(sort_keys, sort_values, capacity)
+    wp.utils.radix_sort_pairs(context.sort_keys, context.sort_values, capacity)
     wp.launch(
       _collect_contact_order,
       dim=capacity,
-      inputs=[capacity, sort_keys, sort_values, contact_worldid],
-      outputs=[permutation, world_counts, status],
+      inputs=[capacity, context.sort_keys, context.sort_values, contact_worldid],
+      outputs=[context.permutation, context.world_counts, context.status],
       device=device,
     )
 
-  wp.utils.array_scan(world_counts, world_offsets[1:], inclusive=True)
+  wp.utils.array_scan(context.world_counts, context.world_offsets[1:], inclusive=True)
 
   return ContactOrder(
-    permutation=permutation,
-    world_counts=world_counts,
-    world_offsets=world_offsets,
-    status=status,
+    permutation=context.permutation,
+    world_counts=context.world_counts,
+    world_offsets=context.world_offsets,
+    status=context.status,
     domain=domain,
-    sort_scratch_bytes=sort_scratch_bytes,
+    sort_scratch_bytes=context.sort_scratch_bytes,
   )

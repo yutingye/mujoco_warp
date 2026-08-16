@@ -5326,6 +5326,7 @@ def make_constraint(m: types.Model, d: types.Data):
       allocation_mode = constraint_allocation.configured_contact_allocation_mode()
       if allocation_mode is constraint_allocation.ContactAllocationMode.REQUIRED:
         constraint_allocation.validate_rigid_contact_allocation_envelope(m)
+        allocation_context = constraint_allocation.require_rigid_contact_allocation_context(d)
         order = contact_order.build_contact_order(
           nworld=d.nworld,
           ngeom=m.ngeom,
@@ -5337,6 +5338,7 @@ def make_constraint(m: types.Model, d: types.Data):
           contact_worldid=d.contact.worldid,
           contact_geomcollisionid=d.contact.geomcollisionid,
           contact_type=d.contact.type,
+          context=allocation_context.contact_order,
         )
         constraint_allocation.allocate_rigid_contact_constraints(
           m,
