@@ -17,6 +17,8 @@ from typing import Tuple
 
 import warp as wp
 
+from mujoco_warp._src import constraint_allocation
+from mujoco_warp._src import contact_order
 from mujoco_warp._src import math
 from mujoco_warp._src import support
 from mujoco_warp._src import types
@@ -5321,7 +5323,28 @@ def make_constraint(m: types.Model, d: types.Data):
       )
 
       has_flex = m.nflex > 0
-      if has_flex:
+      allocation_mode = constraint_allocation.configured_contact_allocation_mode()
+      if allocation_mode is constraint_allocation.ContactAllocationMode.REQUIRED:
+        constraint_allocation.validate_rigid_contact_allocation_envelope(m)
+        order = contact_order.build_contact_order(
+          nworld=d.nworld,
+          ngeom=m.ngeom,
+          nflex=m.nflex,
+          has_sdf_geom=m.has_sdf_geom,
+          contact_callback=m.callback.contactfilter,
+          nacon=d.nacon,
+          contact_geom=d.contact.geom,
+          contact_worldid=d.contact.worldid,
+          contact_geomcollisionid=d.contact.geomcollisionid,
+          contact_type=d.contact.type,
+        )
+        constraint_allocation.allocate_rigid_contact_constraints(
+          m,
+          d,
+          efc_nnz,
+          contact_order=order,
+        )
+      elif has_flex:
         wp.launch(
           _efc_contact_init_flex(m.opt.cone, m.is_sparse, newton),
           dim=d.naconmax,
