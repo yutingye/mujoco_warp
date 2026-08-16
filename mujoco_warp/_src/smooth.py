@@ -1023,20 +1023,18 @@ def camlight(m: Model, d: Data):
 @wp.kernel
 def _crb_accumulate(
   # Model:
+  nbody: int,
   body_parentid: wp.array[int],
   # Data in:
   crb_in: wp.array2d[vec10],
-  # In:
-  body_tree_: wp.array[int],
   # Data out:
   crb_out: wp.array2d[vec10],
 ):
-  worldid, nodeid = wp.tid()
-  bodyid = body_tree_[nodeid]
-  pid = body_parentid[bodyid]
-  if pid == 0:
-    return
-  wp.atomic_add(crb_out, worldid, pid, crb_in[worldid, bodyid])
+  worldid = wp.tid()
+  for bodyid in range(nbody - 1, 0, -1):
+    pid = body_parentid[bodyid]
+    if pid > 0:
+      crb_out[worldid, pid] = crb_in[worldid, pid] + crb_in[worldid, bodyid]
 
 
 @wp.kernel
@@ -1079,9 +1077,7 @@ def crb(m: Model, d: Data):
   """
   wp.copy(d.crb, d.cinert)
 
-  for i in reversed(range(len(m.body_tree))):
-    body_tree = m.body_tree[i]
-    wp.launch(_crb_accumulate, dim=(d.nworld, body_tree.size), inputs=[m.body_parentid, d.crb, body_tree], outputs=[d.crb])
+  wp.launch(_crb_accumulate, dim=d.nworld, inputs=[m.nbody, m.body_parentid, d.crb], outputs=[d.crb])
 
   d.M.zero_()
   wp.launch(

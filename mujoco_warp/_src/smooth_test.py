@@ -59,6 +59,18 @@ def _reverse_subtree_com(body_parentid, body_mass, body_subtreemass, xipos):
   return result
 
 
+def _reverse_crb(body_parentid, cinert):
+  """Computes composite rigid-body inertias in fixed float32 reverse-body order."""
+  body_parentid = np.asarray(body_parentid, dtype=np.int32)
+  result = np.array(cinert, dtype=np.float32, copy=True)
+  for worldid in range(result.shape[0]):
+    for bodyid in range(body_parentid.size - 1, 0, -1):
+      pid = body_parentid[bodyid]
+      if pid > 0:
+        result[worldid, pid] = result[worldid, pid] + result[worldid, bodyid]
+  return result
+
+
 class SmoothTest(parameterized.TestCase):
   def test_mocap_kinematics(self):
     """Tests that mocap bodies and child bodies are correctly updated after mocap_pos changes.
@@ -366,6 +378,127 @@ class SmoothTest(parameterized.TestCase):
     _assert_eq(d.crb.numpy()[0], mjd.crb, "crb")
 
     _assert_eq(d.M.numpy()[0], mjd.M, "M")
+
+  def test_crb_uses_fixed_reverse_order_for_wide_siblings(self):
+    """Tests exact reverse-body CRB accumulation for five siblings."""
+    xml = """
+    <mujoco>
+      <worldbody>
+        <body name="root">
+          <freejoint/>
+          <geom type="sphere" size="0.1" mass="1"/>
+          <body name="child_0"><geom type="sphere" size="0.1" mass="1"/></body>
+          <body name="child_1"><geom type="sphere" size="0.1" mass="1"/></body>
+          <body name="child_2"><geom type="sphere" size="0.1" mass="1"/></body>
+          <body name="child_3"><geom type="sphere" size="0.1" mass="1"/></body>
+          <body name="child_4"><geom type="sphere" size="0.1" mass="1"/></body>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=4)
+    rootid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "root")
+    childids = [mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, f"child_{i}") for i in range(5)]
+    np.testing.assert_array_equal(mjm.body_parentid[childids], np.full(5, rootid))
+
+    cinert = np.zeros((d.nworld, m.nbody, 10), dtype=np.float32)
+    cinert[:, 0] = np.arange(10, dtype=np.float32) + np.float32(100.0)
+    cinert[:, rootid, 0] = np.float32(1.0e8)
+    cinert[:, childids, 0] = np.array([1.0, 1.0, 1.0, -1.0e8, 8.0], dtype=np.float32)
+    cinert[:, :, 1:] = np.arange(d.nworld * m.nbody * 9, dtype=np.float32).reshape(d.nworld, m.nbody, 9) * np.float32(0.125)
+    expected = _reverse_crb(m.body_parentid.numpy(), cinert)
+
+    forward_sum = np.float32(1.0e8)
+    for value in (1.0, 1.0, 1.0, -1.0e8, 8.0):
+      forward_sum = np.float32(forward_sum + np.float32(value))
+    self.assertNotEqual(expected[0, rootid, 0], forward_sum)
+
+    d.cinert.assign(cinert)
+    mjw.crb(m, d)
+    np.testing.assert_array_equal(d.crb.numpy(), expected)
+    np.testing.assert_array_equal(d.crb.numpy()[:, 0], cinert[:, 0])
+    np.testing.assert_array_equal(d.cinert.numpy(), cinert)
+
+  def test_crb_handles_deep_multi_root_fixed_massless_multiworld_alias(self):
+    """Tests in-place reverse accumulation across rigid tree shapes and worlds."""
+    xml = """
+    <mujoco>
+      <worldbody>
+        <body name="root_a">
+          <freejoint/>
+          <geom type="sphere" size="0.1" mass="2"/>
+          <body name="massless_mid">
+            <body name="deep_1">
+              <joint type="hinge"/>
+              <geom type="sphere" size="0.1" mass="3"/>
+              <body name="deep_2">
+                <joint type="hinge"/>
+                <geom type="sphere" size="0.1" mass="4"/>
+              </body>
+            </body>
+          </body>
+          <body name="root_a_sibling">
+            <joint type="hinge"/>
+            <geom type="sphere" size="0.1" mass="5"/>
+          </body>
+        </body>
+        <body name="root_b" pos="1 0 0">
+          <freejoint/>
+          <geom type="sphere" size="0.1" mass="6"/>
+          <body name="root_b_child">
+            <joint type="hinge"/>
+            <geom type="sphere" size="0.1" mass="7"/>
+          </body>
+        </body>
+        <body name="fixed_root" pos="2 0 0">
+          <geom type="sphere" size="0.1" mass="8"/>
+          <body name="fixed_massless">
+            <body name="fixed_child">
+              <geom type="sphere" size="0.1" mass="9"/>
+            </body>
+          </body>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=3)
+    parentid = m.body_parentid.numpy()
+    np.testing.assert_array_less(parentid[1:], np.arange(1, m.nbody, dtype=np.int32))
+    massless_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "massless_mid")
+    fixed_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "fixed_root")
+    self.assertEqual(mjm.body_mass[massless_id], 0.0)
+    self.assertEqual(mjm.body_dofnum[fixed_id], 0)
+
+    cinert = np.arange(d.nworld * m.nbody * 10, dtype=np.float32).reshape(d.nworld, m.nbody, 10)
+    cinert = np.float32(cinert * np.float32(0.03125) - np.float32(4.0))
+    cinert[:, 0] = np.arange(d.nworld * 10, dtype=np.float32).reshape(d.nworld, 10) + np.float32(1000.0)
+    expected = _reverse_crb(parentid, cinert)
+
+    d.cinert.assign(cinert)
+    mjw.crb(m, d)
+    np.testing.assert_array_equal(d.crb.numpy(), expected)
+    np.testing.assert_array_equal(d.crb.numpy()[:, 0], cinert[:, 0])
+    np.testing.assert_array_equal(d.cinert.numpy(), cinert)
+
+  def test_crb_and_m_are_bitwise_repeatable(self):
+    """Tests four-run exact repeatability for CRB and joint-space inertia."""
+    mjm, mjd, m, d = test_data.fixture("pendula.xml", nworld=4)
+    parentid = m.body_parentid.numpy()
+    np.testing.assert_array_less(parentid[1:], np.arange(1, m.nbody, dtype=np.int32))
+
+    repeats = []
+    for _ in range(4):
+      d.crb.fill_(wp.inf)
+      d.M.fill_(wp.inf)
+      mjw.crb(m, d)
+      repeats.append((d.crb.numpy().copy(), d.M.numpy().copy()))
+
+    for crb, M in repeats[1:]:
+      np.testing.assert_array_equal(crb, repeats[0][0])
+      np.testing.assert_array_equal(M, repeats[0][1])
+    for worldid in range(d.nworld):
+      _assert_eq(repeats[0][0][worldid], mjd.crb, "crb")
+      _assert_eq(repeats[0][1][worldid], mjd.M, "M")
 
   @parameterized.parameters(mujoco.mjtJacobian.mjJAC_SPARSE, mujoco.mjtJacobian.mjJAC_DENSE)
   def test_factor_m(self, jacobian):
