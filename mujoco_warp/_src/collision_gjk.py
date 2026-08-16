@@ -834,42 +834,34 @@ def _tri_point_intersect(v1: wp.vec3, v2: wp.vec3, v3: wp.vec3, p: wp.vec3) -> b
 
 
 @wp.func
-def _replace_simplex3(pt: Polytope, v1: int, v2: int, v3: int) -> GJKResult:
-  result = GJKResult()
+def _replace_simplex3(pt: Polytope, v1: int, v2: int, v3: int):
+  # Read the replacement simplex before writing it back because source and
+  # destination vertices may overlap.
+  simplex1_0 = pt.vert[2 * v1]
+  simplex2_0 = pt.vert[2 * v1 + 1]
+  simplex1_1 = pt.vert[2 * v2]
+  simplex2_1 = pt.vert[2 * v2 + 1]
+  simplex1_2 = pt.vert[2 * v3]
+  simplex2_2 = pt.vert[2 * v3 + 1]
+  simplex_index1_0 = pt.vert_index[2 * v1]
+  simplex_index2_0 = pt.vert_index[2 * v1 + 1]
+  simplex_index1_1 = pt.vert_index[2 * v2]
+  simplex_index2_1 = pt.vert_index[2 * v2 + 1]
+  simplex_index1_2 = pt.vert_index[2 * v3]
+  simplex_index2_2 = pt.vert_index[2 * v3 + 1]
 
-  # reset GJK simplex
-  simplex1 = mat43()
-  simplex1[0] = pt.vert[2 * v1]
-  simplex1[1] = pt.vert[2 * v2]
-  simplex1[2] = pt.vert[2 * v3]
-
-  simplex2 = mat43()
-  simplex2[0] = pt.vert[2 * v1 + 1]
-  simplex2[1] = pt.vert[2 * v2 + 1]
-  simplex2[2] = pt.vert[2 * v3 + 1]
-
-  simplex = mat43()
-  simplex[0] = simplex1[0] - simplex2[0]
-  simplex[1] = simplex1[1] - simplex2[1]
-  simplex[2] = simplex1[2] - simplex2[2]
-
-  simplex_index1 = wp.vec4i()
-  simplex_index1[0] = pt.vert_index[2 * v1]
-  simplex_index1[1] = pt.vert_index[2 * v2]
-  simplex_index1[2] = pt.vert_index[2 * v3]
-
-  simplex_index2 = wp.vec4i()
-  simplex_index2[0] = pt.vert_index[2 * v1 + 1]
-  simplex_index2[1] = pt.vert_index[2 * v2 + 1]
-  simplex_index2[2] = pt.vert_index[2 * v3 + 1]
-
-  result.simplex = simplex
-  result.simplex1 = simplex1
-  result.simplex2 = simplex2
-  result.simplex_index1 = simplex_index1
-  result.simplex_index2 = simplex_index2
-
-  return result
+  pt.vert[0] = simplex1_0
+  pt.vert[1] = simplex2_0
+  pt.vert[2] = simplex1_1
+  pt.vert[3] = simplex2_1
+  pt.vert[4] = simplex1_2
+  pt.vert[5] = simplex2_2
+  pt.vert_index[0] = simplex_index1_0
+  pt.vert_index[1] = simplex_index2_0
+  pt.vert_index[2] = simplex_index1_1
+  pt.vert_index[3] = simplex_index2_1
+  pt.vert_index[4] = simplex_index1_2
+  pt.vert_index[5] = simplex_index2_2
 
 
 @wp.func
@@ -1012,21 +1004,18 @@ def _epa_witness(
 def _polytope2(
   # In:
   pt: Polytope,
-  simplex: mat43,
-  simplex1: mat43,
-  simplex2: mat43,
-  simplex_index1: wp.vec4i,
-  simplex_index2: wp.vec4i,
   geom1: Geom,
   geom2: Geom,
   geomtype1: int,
   geomtype2: int,
-) -> Tuple[Polytope, GJKResult]:
+) -> Polytope:
   """Create polytope for EPA given a 1-simplex from GJK."""
-  diff = simplex[1] - simplex[0]
+  simplex0 = pt.vert[0] - pt.vert[1]
+  simplex1 = pt.vert[2] - pt.vert[3]
+  diff = simplex1 - simplex0
 
   # set the polytope center
-  pt.center = 0.5 * (simplex[0] + simplex[1])
+  pt.center = 0.5 * (simplex0 + simplex1)
 
   # find component with smallest magnitude (so cross product is largest)
   value = FLOAT_MAX
@@ -1046,17 +1035,6 @@ def _polytope2(
   d2 = R @ d1
   d3 = R @ d2
 
-  # save vertices and get indices for each one
-  pt.vert[0] = simplex1[0]
-  pt.vert[1] = simplex2[0]
-  pt.vert[2] = simplex1[1]
-  pt.vert[3] = simplex2[1]
-
-  pt.vert_index[0] = simplex_index1[0]
-  pt.vert_index[1] = simplex_index2[0]
-  pt.vert_index[2] = simplex_index1[1]
-  pt.vert_index[3] = simplex_index2[1]
-
   _epa_support(pt, 2, geom1, geom2, geomtype1, geomtype2, d1 / wp.norm_l2(d1))
   _epa_support(pt, 3, geom1, geom2, geomtype1, geomtype2, d2 / wp.norm_l2(d2))
   _epa_support(pt, 4, geom1, geom2, geomtype1, geomtype2, d3 / wp.norm_l2(d3))
@@ -1064,41 +1042,47 @@ def _polytope2(
   # build hexahedron
   if _attach_face(pt, 0, 0, 2, 3) < MIN_DIST2:
     pt.status = -1
-    return pt, _replace_simplex3(pt, 0, 2, 3)
+    _replace_simplex3(pt, 0, 2, 3)
+    return pt
 
   if _attach_face(pt, 1, 0, 4, 2) < MIN_DIST2:
     pt.status = -1
-    return pt, _replace_simplex3(pt, 0, 4, 2)
+    _replace_simplex3(pt, 0, 4, 2)
+    return pt
 
   if _attach_face(pt, 2, 0, 3, 4) < MIN_DIST2:
     pt.status = -1
-    return pt, _replace_simplex3(pt, 0, 3, 4)
+    _replace_simplex3(pt, 0, 3, 4)
+    return pt
 
   if _attach_face(pt, 3, 1, 3, 2) < MIN_DIST2:
     pt.status = -1
-    return pt, _replace_simplex3(pt, 1, 3, 2)
+    _replace_simplex3(pt, 1, 3, 2)
+    return pt
 
   if _attach_face(pt, 4, 1, 2, 4) < MIN_DIST2:
     pt.status = -1
-    return pt, _replace_simplex3(pt, 1, 2, 4)
+    _replace_simplex3(pt, 1, 2, 4)
+    return pt
 
   if _attach_face(pt, 5, 1, 4, 3) < MIN_DIST2:
     pt.status = -1
-    return pt, _replace_simplex3(pt, 1, 4, 3)
+    _replace_simplex3(pt, 1, 4, 3)
+    return pt
 
   # check hexahedron is convex
   v2 = pt.vert[4] - pt.vert[5]
   v3 = pt.vert[6] - pt.vert[7]
   v4 = pt.vert[8] - pt.vert[9]
-  if not _ray_triangle(simplex[0], simplex[1], v2, v3, v4):
+  if not _ray_triangle(simplex0, simplex1, v2, v3, v4):
     pt.status = 1
-    return pt, GJKResult()
+    return pt
 
   # set polytope counts
   pt.nvert = 5
   pt.nface = 6
   pt.status = 0
-  return pt, GJKResult()
+  return pt
 
 
 @wp.func
@@ -1106,46 +1090,31 @@ def _polytope3(
   # In:
   pt: Polytope,
   dist: float,
-  simplex: mat43,
-  simplex1: mat43,
-  simplex2: mat43,
-  simplex_index1: wp.vec4i,
-  simplex_index2: wp.vec4i,
   geom1: Geom,
   geom2: Geom,
   geomtype1: int,
   geomtype2: int,
 ) -> Polytope:
   """Create polytope for EPA given a 2-simplex from GJK."""
+  simplex0 = pt.vert[0] - pt.vert[1]
+  simplex1 = pt.vert[2] - pt.vert[3]
+  simplex2 = pt.vert[4] - pt.vert[5]
+
   # set the polytope center
-  pt.center = (simplex[0] + simplex[1] + simplex[2]) * wp.static(1.0 / 3.0)
+  pt.center = (simplex0 + simplex1 + simplex2) * wp.static(1.0 / 3.0)
 
   # get normals in both directions
-  n = wp.cross(simplex[1] - simplex[0], simplex[2] - simplex[0])
+  n = wp.cross(simplex1 - simplex0, simplex2 - simplex0)
   if wp.norm_l2(n) < MINVAL:
     pt.status = 2
     return pt
 
-  pt.vert[0] = simplex1[0]
-  pt.vert[1] = simplex2[0]
-  pt.vert[2] = simplex1[1]
-  pt.vert[3] = simplex2[1]
-  pt.vert[4] = simplex1[2]
-  pt.vert[5] = simplex2[2]
-
-  pt.vert_index[0] = simplex_index1[0]
-  pt.vert_index[1] = simplex_index2[0]
-  pt.vert_index[2] = simplex_index1[1]
-  pt.vert_index[3] = simplex_index2[1]
-  pt.vert_index[4] = simplex_index1[2]
-  pt.vert_index[5] = simplex_index2[2]
-
   _epa_support(pt, 3, geom1, geom2, geomtype1, geomtype2, -n)
   _epa_support(pt, 4, geom1, geom2, geomtype1, geomtype2, n)
 
-  v1 = simplex[0]
-  v2 = simplex[1]
-  v3 = simplex[2]
+  v1 = simplex0
+  v2 = simplex1
+  v3 = simplex2
   v4 = pt.vert[6] - pt.vert[7]
   v5 = pt.vert[8] - pt.vert[9]
 
@@ -1196,33 +1165,15 @@ def _polytope3(
 def _polytope4(
   # In:
   pt: Polytope,
-  simplex: mat43,
-  simplex1: mat43,
-  simplex2: mat43,
-  simplex_index1: wp.vec4i,
-  simplex_index2: wp.vec4i,
-) -> Tuple[Polytope, GJKResult]:
+) -> Polytope:
   """Create polytope for EPA given a 3-simplex from GJK."""
+  simplex0 = pt.vert[0] - pt.vert[1]
+  simplex1 = pt.vert[2] - pt.vert[3]
+  simplex2 = pt.vert[4] - pt.vert[5]
+  simplex3 = pt.vert[6] - pt.vert[7]
+
   # set the polytope center
-  pt.center = 0.25 * (simplex[0] + simplex[1] + simplex[2] + simplex[3])
-
-  pt.vert[0] = simplex1[0]
-  pt.vert[1] = simplex2[0]
-  pt.vert[2] = simplex1[1]
-  pt.vert[3] = simplex2[1]
-  pt.vert[4] = simplex1[2]
-  pt.vert[5] = simplex2[2]
-  pt.vert[6] = simplex1[3]
-  pt.vert[7] = simplex2[3]
-
-  pt.vert_index[0] = simplex_index1[0]
-  pt.vert_index[1] = simplex_index2[0]
-  pt.vert_index[2] = simplex_index1[1]
-  pt.vert_index[3] = simplex_index2[1]
-  pt.vert_index[4] = simplex_index1[2]
-  pt.vert_index[5] = simplex_index2[2]
-  pt.vert_index[6] = simplex_index1[3]
-  pt.vert_index[7] = simplex_index2[3]
+  pt.center = 0.25 * (simplex0 + simplex1 + simplex2 + simplex3)
 
   dist = wp.vec4()
   idx = int(0)
@@ -1231,47 +1182,52 @@ def _polytope4(
   dist[0] = _attach_face(pt, 0, 0, 1, 2)
   if dist[0] < MIN_DIST4:
     pt.status = -1
-    return pt, _replace_simplex3(pt, 0, 1, 2)
+    _replace_simplex3(pt, 0, 1, 2)
+    return pt
 
   dist[1] = _attach_face(pt, 1, 0, 3, 1)
   if dist[1] < MIN_DIST4:
     pt.status = -1
-    return pt, _replace_simplex3(pt, 0, 3, 1)
+    _replace_simplex3(pt, 0, 3, 1)
+    return pt
   idx = wp.where(dist[0] < dist[1], 0, 1)
 
   dist[2] = _attach_face(pt, 2, 0, 2, 3)
   if dist[2] < MIN_DIST4:
     pt.status = -1
-    return pt, _replace_simplex3(pt, 0, 2, 3)
+    _replace_simplex3(pt, 0, 2, 3)
+    return pt
   idx = wp.where(dist[2] < dist[idx], 2, idx)
 
   dist[3] = _attach_face(pt, 3, 3, 2, 1)
   if dist[3] < MIN_DIST4:
     pt.status = -1
-    return pt, _replace_simplex3(pt, 3, 2, 1)
+    _replace_simplex3(pt, 3, 2, 1)
+    return pt
   idx = wp.where(dist[3] < dist[idx], 3, idx)
 
-  if not _test_tetra(simplex[0], simplex[1], simplex[2], simplex[3]):
+  if not _test_tetra(simplex0, simplex1, simplex2, simplex3):
     if dist[idx] > MINVAL:
       pt.status = 12
-      return pt, GJKResult()
+      return pt
 
     # fallback to closest face
     pt.status = -1
     if idx == 0:
-      return pt, _replace_simplex3(pt, 0, 1, 2)
+      _replace_simplex3(pt, 0, 1, 2)
     elif idx == 1:
-      return pt, _replace_simplex3(pt, 0, 3, 1)
+      _replace_simplex3(pt, 0, 3, 1)
     elif idx == 2:
-      return pt, _replace_simplex3(pt, 0, 2, 3)
+      _replace_simplex3(pt, 0, 2, 3)
     else:
-      return pt, _replace_simplex3(pt, 3, 2, 1)
+      _replace_simplex3(pt, 3, 2, 1)
+    return pt
 
   # set polytope counts
   pt.nvert = 4
   pt.nface = 4
   pt.status = 0
-  return pt, GJKResult()
+  return pt
 
 
 @wp.func
@@ -2435,53 +2391,30 @@ def epa_phase(
   pt.face_norm2 = face_norm2
   pt.horizon = horizon
 
+  # Stage the GJK simplex in the EPA vertex scratch once. Polytope
+  # construction and any 3-simplex fallback operate on this compact layout.
+  for i in range(4):
+    pt.vert[2 * i] = result.simplex1[i]
+    pt.vert[2 * i + 1] = result.simplex2[i]
+    pt.vert_index[2 * i] = result.simplex_index1[i]
+    pt.vert_index[2 * i + 1] = result.simplex_index2[i]
+
   if result.dim == 2:
-    pt, new_result = _polytope2(
+    pt = _polytope2(
       pt,
-      result.simplex,
-      result.simplex1,
-      result.simplex2,
-      result.simplex_index1,
-      result.simplex_index2,
       geom1,
       geom2,
       geomtype1,
       geomtype2,
     )
-    if pt.status == -1:
-      result.simplex = new_result.simplex
-      result.simplex1 = new_result.simplex1
-      result.simplex2 = new_result.simplex2
-      result.simplex_index1 = new_result.simplex_index1
-      result.simplex_index2 = new_result.simplex_index2
-      result.dim = 3
   elif result.dim == 4:
-    pt, new_result = _polytope4(
-      pt,
-      result.simplex,
-      result.simplex1,
-      result.simplex2,
-      result.simplex_index1,
-      result.simplex_index2,
-    )
-    if pt.status == -1:
-      result.simplex = new_result.simplex
-      result.simplex1 = new_result.simplex1
-      result.simplex2 = new_result.simplex2
-      result.simplex_index1 = new_result.simplex_index1
-      result.simplex_index2 = new_result.simplex_index2
-      result.dim = 3
+    pt = _polytope4(pt)
 
   # polytope2 and polytope4 may need to fallback here
-  if result.dim == 3:
+  if result.dim == 3 or pt.status == -1:
     pt = _polytope3(
       pt,
       result.dist,
-      result.simplex,
-      result.simplex1,
-      result.simplex2,
-      result.simplex_index1,
-      result.simplex_index2,
       geom1,
       geom2,
       geomtype1,
