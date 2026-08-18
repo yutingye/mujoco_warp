@@ -1449,26 +1449,21 @@ def _rne_cfrc(m: Model, d: Data, flg_cfrc_ext: bool = False):
 @wp.kernel
 def _cfrc_backward(
   # Model:
+  nbody: int,
   body_parentid: wp.array[int],
   # Data in:
   cfrc_int_in: wp.array2d[wp.spatial_vector],
-  # In:
-  body_tree_: wp.array[int],
   # Data out:
   cfrc_int_out: wp.array2d[wp.spatial_vector],
 ):
-  worldid, nodeid = wp.tid()
-  bodyid = body_tree_[nodeid]
-  pid = body_parentid[bodyid]
-  if bodyid != 0:
-    wp.atomic_add(cfrc_int_out[worldid], pid, cfrc_int_in[worldid, bodyid])
+  worldid = wp.tid()
+  for bodyid in range(nbody - 1, 0, -1):
+    pid = body_parentid[bodyid]
+    cfrc_int_out[worldid, pid] = cfrc_int_in[worldid, pid] + cfrc_int_in[worldid, bodyid]
 
 
 def _rne_cfrc_backward(m: Model, d: Data):
-  for body_tree in reversed(m.body_tree):
-    wp.launch(
-      _cfrc_backward, dim=[d.nworld, body_tree.size], inputs=[m.body_parentid, d.cfrc_int, body_tree], outputs=[d.cfrc_int]
-    )
+  wp.launch(_cfrc_backward, dim=d.nworld, inputs=[m.nbody, m.body_parentid, d.cfrc_int], outputs=[d.cfrc_int])
 
 
 @wp.kernel

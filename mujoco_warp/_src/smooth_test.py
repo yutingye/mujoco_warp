@@ -25,6 +25,7 @@ import mujoco_warp as mjw
 from mujoco_warp import ConeType
 from mujoco_warp import DisableBit
 from mujoco_warp import test_data
+from mujoco_warp._src import smooth
 from mujoco_warp._src import types
 
 # tolerance for difference between MuJoCo and MJWarp smooth calculations - mostly
@@ -68,6 +69,17 @@ def _reverse_crb(body_parentid, cinert):
       pid = body_parentid[bodyid]
       if pid > 0:
         result[worldid, pid] = result[worldid, pid] + result[worldid, bodyid]
+  return result
+
+
+def _reverse_cfrc(body_parentid, cfrc_int):
+  """Computes internal forces in fixed float32 reverse-body order."""
+  body_parentid = np.asarray(body_parentid, dtype=np.int32)
+  result = np.array(cfrc_int, dtype=np.float32, copy=True)
+  for worldid in range(result.shape[0]):
+    for bodyid in range(body_parentid.size - 1, 0, -1):
+      pid = body_parentid[bodyid]
+      result[worldid, pid] = np.float32(result[worldid, pid] + result[worldid, bodyid])
   return result
 
 
@@ -537,6 +549,138 @@ class SmoothTest(parameterized.TestCase):
 
     mjw.solve_m(m, d, d.qacc_smooth, d.qfrc_smooth)
     _assert_eq(d.qacc_smooth.numpy()[0], qacc_smooth[0], "qacc_smooth")
+
+  def test_rne_cfrc_backward_uses_fixed_reverse_order_for_wide_siblings(self):
+    """Tests exact reverse-body force accumulation for five siblings."""
+    xml = """
+    <mujoco>
+      <worldbody>
+        <body name="root">
+          <freejoint/>
+          <geom type="sphere" size="0.1" mass="1"/>
+          <body name="child_0"><geom type="sphere" size="0.1" mass="1"/></body>
+          <body name="child_1"><geom type="sphere" size="0.1" mass="1"/></body>
+          <body name="child_2"><geom type="sphere" size="0.1" mass="1"/></body>
+          <body name="child_3"><geom type="sphere" size="0.1" mass="1"/></body>
+          <body name="child_4"><geom type="sphere" size="0.1" mass="1"/></body>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=4)
+    parentid = m.body_parentid.numpy()
+    np.testing.assert_array_less(parentid[1:], np.arange(1, m.nbody, dtype=np.int32))
+    rootid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "root")
+    childids = [mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, f"child_{i}") for i in range(5)]
+    np.testing.assert_array_equal(parentid[childids], np.full(5, rootid))
+
+    cfrc_int = np.zeros((d.nworld, m.nbody, 6), dtype=np.float32)
+    cfrc_int[:, 0, 0] = np.arange(d.nworld, dtype=np.float32) + np.float32(1000.0)
+    cfrc_int[:, rootid, 0] = np.float32(1.0e8)
+    cfrc_int[:, childids, 0] = np.array([1.0, 1.0, 1.0, -1.0e8, 8.0], dtype=np.float32)
+    cfrc_int[:, :, 1:] = np.arange(d.nworld * m.nbody * 5, dtype=np.float32).reshape(d.nworld, m.nbody, 5)
+    expected = _reverse_cfrc(parentid, cfrc_int)
+
+    ascending = np.array(cfrc_int, copy=True)
+    for worldid in range(d.nworld):
+      for bodyid in range(1, m.nbody):
+        pid = parentid[bodyid]
+        ascending[worldid, pid] = np.float32(ascending[worldid, pid] + ascending[worldid, bodyid])
+    self.assertFalse(np.array_equal(expected, ascending))
+
+    alternative = np.array(cfrc_int, copy=True)
+    alternative_order = [childids[4], childids[0], childids[3], childids[1], childids[2], rootid]
+    for worldid in range(d.nworld):
+      for bodyid in alternative_order:
+        pid = parentid[bodyid]
+        alternative[worldid, pid] = np.float32(alternative[worldid, pid] + alternative[worldid, bodyid])
+    self.assertFalse(np.array_equal(expected, alternative))
+
+    repeats = []
+    for _ in range(4):
+      d.cfrc_int.assign(cfrc_int)
+      smooth._rne_cfrc_backward(m, d)
+      repeats.append(d.cfrc_int.numpy().copy())
+    np.testing.assert_array_equal(repeats[0], expected)
+    self.assertFalse(np.array_equal(repeats[0][:, 0], cfrc_int[:, 0]))
+    for repeat in repeats[1:]:
+      np.testing.assert_array_equal(repeat, repeats[0])
+
+  def test_rne_cfrc_backward_handles_deep_multi_root_fixed_massless_multiworld_alias(self):
+    """Tests fixed in-place force accumulation across rigid tree shapes."""
+    xml = """
+    <mujoco>
+      <worldbody>
+        <body name="root_a">
+          <freejoint/>
+          <geom type="sphere" size="0.1" mass="2"/>
+          <body name="massless_mid">
+            <body name="deep_1">
+              <joint type="hinge"/>
+              <geom type="sphere" size="0.1" mass="3"/>
+              <body name="deep_2">
+                <joint type="hinge"/>
+                <geom type="sphere" size="0.1" mass="4"/>
+              </body>
+            </body>
+          </body>
+          <body name="root_a_sibling">
+            <joint type="hinge"/>
+            <geom type="sphere" size="0.1" mass="5"/>
+          </body>
+        </body>
+        <body name="root_b" pos="1 0 0">
+          <freejoint/>
+          <geom type="sphere" size="0.1" mass="6"/>
+          <body name="root_b_child">
+            <joint type="hinge"/>
+            <geom type="sphere" size="0.1" mass="7"/>
+          </body>
+        </body>
+        <body name="fixed_root" pos="2 0 0">
+          <geom type="sphere" size="0.1" mass="8"/>
+          <body name="fixed_massless">
+            <body name="fixed_child">
+              <geom type="sphere" size="0.1" mass="9"/>
+            </body>
+          </body>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=3)
+    parentid = m.body_parentid.numpy()
+    np.testing.assert_array_less(parentid[1:], np.arange(1, m.nbody, dtype=np.int32))
+    massless_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "massless_mid")
+    fixed_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "fixed_root")
+    self.assertEqual(mjm.body_mass[massless_id], 0.0)
+    self.assertEqual(mjm.body_dofnum[fixed_id], 0)
+
+    cfrc_int = np.arange(d.nworld * m.nbody * 6, dtype=np.float32).reshape(d.nworld, m.nbody, 6)
+    cfrc_int = np.float32(cfrc_int * np.float32(0.03125) - np.float32(4.0))
+    cfrc_int[:, 0] = np.arange(d.nworld * 6, dtype=np.float32).reshape(d.nworld, 6) + np.float32(1000.0)
+    expected = _reverse_cfrc(parentid, cfrc_int)
+
+    d.cfrc_int.assign(cfrc_int)
+    smooth._rne_cfrc_backward(m, d)
+    np.testing.assert_array_equal(d.cfrc_int.numpy(), expected)
+    self.assertFalse(np.array_equal(d.cfrc_int.numpy()[:, 0], cfrc_int[:, 0]))
+
+  def test_rne_cfrc_and_qfrc_bias_are_bitwise_repeatable(self):
+    """Tests four-run exact repeatability for internal and generalized forces."""
+    _, _, m, d = test_data.fixture("pendula.xml", nworld=4)
+    np.testing.assert_array_less(m.body_parentid.numpy()[1:], np.arange(1, m.nbody, dtype=np.int32))
+
+    repeats = []
+    for _ in range(4):
+      d.cfrc_int.fill_(wp.inf)
+      d.qfrc_bias.fill_(wp.inf)
+      mjw.rne(m, d)
+      repeats.append((d.cfrc_int.numpy().copy(), d.qfrc_bias.numpy().copy()))
+
+    for cfrc_int, qfrc_bias in repeats[1:]:
+      np.testing.assert_array_equal(cfrc_int, repeats[0][0])
+      np.testing.assert_array_equal(qfrc_bias, repeats[0][1])
 
   @parameterized.parameters(0, DisableBit.GRAVITY)
   def test_rne(self, gravity):
