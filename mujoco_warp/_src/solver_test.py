@@ -15,6 +15,8 @@
 
 """Tests for solver functions."""
 
+from unittest import mock
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -38,6 +40,378 @@ def _assert_eq(a, b, name):
   tol = _TOLERANCE * 20  # avoid test noise
   err_msg = f"mismatch: {name}"
   np.testing.assert_allclose(a, b, err_msg=err_msg, atol=tol, rtol=tol)
+
+
+def _sparse_qfrc_constraint_reference(
+  nefc,
+  njmax,
+  rownnz,
+  rowadr,
+  colind,
+  jacobian,
+  force,
+  dof_cdof,
+  changed,
+  done,
+  initial,
+  compact,
+):
+  """Sequential float32 reference for the world-owned sparse J.T @ force."""
+  result = np.array(initial, dtype=np.float32, copy=True)
+  for worldid in range(len(nefc)):
+    if done[worldid] or changed[worldid] == 0:
+      continue
+    for efcid in range(min(int(nefc[worldid]), njmax)):
+      row_force = np.float32(force[worldid, efcid])
+      if row_force == np.float32(0.0):
+        continue
+      for offset in range(int(rownnz[worldid, efcid])):
+        sparseid = int(rowadr[worldid, efcid]) + offset
+        dofid = int(colind[worldid, 0, sparseid])
+        if compact:
+          dofid = int(dof_cdof[worldid, dofid])
+          if dofid < 0:
+            continue
+        contribution = np.float32(np.float32(jacobian[worldid, 0, sparseid]) * row_force)
+        result[worldid, dofid] = np.float32(result[worldid, dofid] + contribution)
+  return result
+
+
+def _launch_sparse_qfrc_constraint(
+  nefc,
+  njmax,
+  rownnz,
+  rowadr,
+  colind,
+  jacobian,
+  force,
+  dof_cdof,
+  changed,
+  done,
+  initial,
+  compact,
+  zero_first=False,
+):
+  """Launch the selected accumulation kernel with independently owned inputs."""
+  output = wp.array(np.array(initial, dtype=np.float32, copy=True), dtype=float)
+  changed_array = wp.array(np.asarray(changed, dtype=np.int32), dtype=int)
+  done_array = wp.array(np.asarray(done, dtype=np.bool_), dtype=bool)
+  if zero_first:
+    wp.launch(
+      solver._zero_qfrc_constraint_sparse,
+      dim=(len(nefc), initial.shape[1]),
+      inputs=[changed_array, done_array],
+      outputs=[output],
+    )
+  wp.launch(
+    solver._update_constraint_init_qfrc_constraint_sparse(compact),
+    dim=len(nefc),
+    inputs=[
+      wp.array(np.asarray(nefc, dtype=np.int32), dtype=int),
+      wp.array(np.asarray(rownnz, dtype=np.int32), dtype=int),
+      wp.array(np.asarray(rowadr, dtype=np.int32), dtype=int),
+      wp.array(np.asarray(colind, dtype=np.int32), dtype=int),
+      wp.array(np.asarray(jacobian, dtype=np.float32), dtype=float),
+      wp.array(np.asarray(force, dtype=np.float32), dtype=float),
+      wp.array(np.asarray(dof_cdof, dtype=np.int32), dtype=int),
+      njmax,
+      changed_array,
+      done_array,
+    ],
+    outputs=[output],
+    block_dim=32,
+  )
+  wp.synchronize()
+  return output.numpy()
+
+
+@wp.kernel
+def _single_writer_atomic_product_reference(
+  # In:
+  jacobian: wp.array2d[float],
+  force: wp.array2d[float],
+  count: wp.array[int],
+  # Out:
+  output: wp.array2d[float],
+):
+  """Device reference for the retained multiply-plus-atomic primitive."""
+  worldid = wp.tid()
+  for i in range(count[worldid]):
+    wp.atomic_add(output[worldid], 0, jacobian[worldid, i] * force[worldid, i])
+
+
+class SparseQfrcConstraintTest(parameterized.TestCase):
+  @parameterized.named_parameters(
+    ("registered_order", (2**24, 1.0, -(2**24)), np.float32(0.0)),
+    ("permuted_order", (2**24, -(2**24), 1.0), np.float32(1.0)),
+  )
+  def test_world_owned_accumulation_matches_ordered_float32_reference(self, ordered_values, first_expected):
+    nefc = np.array([7], dtype=np.int32)
+    njmax = 6
+    rownnz = np.array([[1, 1, 1, 0, 1, 1, 1]], dtype=np.int32)
+    rowadr = np.array([[0, 1, 2, 3, 3, 4, 5]], dtype=np.int32)
+    colind = np.array([[[0, 0, 0, 1, 2, 0]]], dtype=np.int32)
+    jacobian = np.array([[list(ordered_values) + [999.0, 3.0, 777.0]]], dtype=np.float32)
+    force = np.array([[1.0, 1.0, 1.0, 1.0, 0.0, 2.0, 1.0]], dtype=np.float32)
+    dof_cdof = np.array([[0, 1, 2]], dtype=np.int32)
+    changed = np.array([1], dtype=np.int32)
+    done = np.array([False])
+    initial = np.zeros((1, 4), dtype=np.float32)
+
+    expected = _sparse_qfrc_constraint_reference(
+      nefc,
+      njmax,
+      rownnz,
+      rowadr,
+      colind,
+      jacobian,
+      force,
+      dof_cdof,
+      changed,
+      done,
+      initial,
+      compact=False,
+    )
+    self.assertEqual(expected[0, 0], first_expected)
+    np.testing.assert_array_equal(expected[0, 1:], np.array([0.0, 6.0, 0.0], dtype=np.float32))
+
+    repeated = []
+    for _ in range(4):
+      got = _launch_sparse_qfrc_constraint(
+        nefc,
+        njmax,
+        rownnz,
+        rowadr,
+        colind,
+        jacobian,
+        force,
+        dof_cdof,
+        changed,
+        done,
+        initial,
+        compact=False,
+      )
+      np.testing.assert_array_equal(got.view(np.uint32), expected.view(np.uint32))
+      repeated.append(got.view(np.uint32))
+    for got in repeated[1:]:
+      np.testing.assert_array_equal(got, repeated[0])
+
+  @parameterized.named_parameters(
+    ("identity", (0, 1, 2)),
+    ("permuted", (2, 0, 1)),
+    ("inactive", (0, -1, 1)),
+    ("duplicate", (0, 0, 1)),
+  )
+  def test_compact_mapping_matches_ordered_reference(self, mapping):
+    nefc = np.array([4], dtype=np.int32)
+    njmax = 4
+    rownnz = np.ones((1, 4), dtype=np.int32)
+    rowadr = np.array([[0, 1, 2, 3]], dtype=np.int32)
+    colind = np.array([[[0, 1, 2, 1]]], dtype=np.int32)
+    jacobian = np.array([[[1.0, 2.0, 3.0, 4.0]]], dtype=np.float32)
+    force = np.ones((1, 4), dtype=np.float32)
+    dof_cdof = np.array([mapping], dtype=np.int32)
+    changed = np.array([1], dtype=np.int32)
+    done = np.array([False])
+    initial = np.zeros((1, 5), dtype=np.float32)
+
+    expected = _sparse_qfrc_constraint_reference(
+      nefc,
+      njmax,
+      rownnz,
+      rowadr,
+      colind,
+      jacobian,
+      force,
+      dof_cdof,
+      changed,
+      done,
+      initial,
+      compact=True,
+    )
+    got = _launch_sparse_qfrc_constraint(
+      nefc,
+      njmax,
+      rownnz,
+      rowadr,
+      colind,
+      jacobian,
+      force,
+      dof_cdof,
+      changed,
+      done,
+      initial,
+      compact=True,
+    )
+    np.testing.assert_array_equal(got.view(np.uint32), expected.view(np.uint32))
+    np.testing.assert_array_equal(got[0, 3:], np.zeros(2, dtype=np.float32))
+
+  @parameterized.product(compact=(False, True), stable_fast=(False, True))
+  def test_done_and_stable_fast_worlds_preserve_output(self, compact, stable_fast):
+    nefc = np.ones(3, dtype=np.int32)
+    njmax = 1
+    rownnz = np.ones((3, 1), dtype=np.int32)
+    rowadr = np.zeros((3, 1), dtype=np.int32)
+    colind = np.zeros((3, 1, 1), dtype=np.int32)
+    jacobian = np.array([[[2.0]], [[3.0]], [[4.0]]], dtype=np.float32)
+    force = np.ones((3, 1), dtype=np.float32)
+    dof_cdof = np.zeros((3, 1), dtype=np.int32)
+    changed = np.array([1, 0, 1], dtype=np.int32) if stable_fast else nefc.copy()
+    done = np.array([False, False, True])
+    initial = np.array([[0.0], [17.0 if stable_fast else 0.0], [23.0]], dtype=np.float32)
+
+    expected = _sparse_qfrc_constraint_reference(
+      nefc,
+      njmax,
+      rownnz,
+      rowadr,
+      colind,
+      jacobian,
+      force,
+      dof_cdof,
+      changed,
+      done,
+      initial,
+      compact,
+    )
+    got = _launch_sparse_qfrc_constraint(
+      nefc,
+      njmax,
+      rownnz,
+      rowadr,
+      colind,
+      jacobian,
+      force,
+      dof_cdof,
+      changed,
+      done,
+      initial,
+      compact,
+    )
+    np.testing.assert_array_equal(got.view(np.uint32), expected.view(np.uint32))
+    self.assertEqual(got[2, 0], np.float32(23.0))
+    if stable_fast:
+      self.assertEqual(got[1, 0], np.float32(17.0))
+
+  def test_zero_then_accumulate_clears_only_rebuilt_worlds_and_padding(self):
+    nefc = np.ones(3, dtype=np.int32)
+    njmax = 1
+    rownnz = np.ones((3, 1), dtype=np.int32)
+    rowadr = np.zeros((3, 1), dtype=np.int32)
+    colind = np.zeros((3, 1, 1), dtype=np.int32)
+    jacobian = np.array([[[2.0]], [[3.0]], [[4.0]]], dtype=np.float32)
+    force = np.ones((3, 1), dtype=np.float32)
+    dof_cdof = np.zeros((3, 1), dtype=np.int32)
+    changed = np.array([1, 0, 1], dtype=np.int32)
+    done = np.array([False, False, True])
+    poisoned = np.full((3, 5), np.float32(12345.0), dtype=np.float32)
+    zeroed = poisoned.copy()
+    zeroed[0] = 0.0
+
+    expected = _sparse_qfrc_constraint_reference(
+      nefc,
+      njmax,
+      rownnz,
+      rowadr,
+      colind,
+      jacobian,
+      force,
+      dof_cdof,
+      changed,
+      done,
+      zeroed,
+      compact=True,
+    )
+    got = _launch_sparse_qfrc_constraint(
+      nefc,
+      njmax,
+      rownnz,
+      rowadr,
+      colind,
+      jacobian,
+      force,
+      dof_cdof,
+      changed,
+      done,
+      poisoned,
+      compact=True,
+      zero_first=True,
+    )
+    np.testing.assert_array_equal(got.view(np.uint32), expected.view(np.uint32))
+    np.testing.assert_array_equal(got[0, 1:], np.zeros(4, dtype=np.float32))
+    np.testing.assert_array_equal(got[1:], poisoned[1:])
+
+  def test_retained_atomic_primitive_matches_device_reference(self):
+    tiny = np.nextafter(np.float32(0.0), np.float32(1.0))
+    values = np.array(
+      [
+        [np.float32(-0.0), 0.0, 0.0],
+        [tiny, tiny, -tiny],
+      ],
+      dtype=np.float32,
+    )
+    forces = np.array([[-1.0, 0.0, 0.0], [1.0, 1.0, 1.0]], dtype=np.float32)
+    nefc = np.array([1, 3], dtype=np.int32)
+    rownnz = np.array([[1, 0, 0], [1, 1, 1]], dtype=np.int32)
+    rowadr = np.array([[0, 1, 1], [0, 1, 2]], dtype=np.int32)
+    colind = np.zeros((2, 1, values.shape[1]), dtype=np.int32)
+    initial = np.array([[np.float32(-0.0)], [np.float32(0.0)]], dtype=np.float32)
+
+    got = _launch_sparse_qfrc_constraint(
+      nefc,
+      values.shape[1],
+      rownnz,
+      rowadr,
+      colind,
+      values[:, None, :],
+      forces,
+      np.zeros((2, 1), dtype=np.int32),
+      np.ones(2, dtype=np.int32),
+      np.zeros(2, dtype=np.bool_),
+      initial,
+      compact=False,
+    )
+    reference = wp.array(initial, dtype=float)
+    wp.launch(
+      _single_writer_atomic_product_reference,
+      dim=len(nefc),
+      inputs=[
+        wp.array(values, dtype=float),
+        wp.array(forces, dtype=float),
+        wp.array(nefc, dtype=int),
+      ],
+      outputs=[reference],
+      block_dim=32,
+    )
+    wp.synchronize()
+    reference_bits = reference.numpy().view(np.uint32)
+    np.testing.assert_array_equal(got.view(np.uint32), reference_bits)
+    self.assertEqual(reference_bits[0, 0], np.uint32(0), "-0 + +0 must produce positive zero")
+
+  def test_update_constraint_launch_contract_and_storage_ownership(self):
+    _, _, m, d = test_data.fixture(
+      "constraints.xml",
+      overrides={"opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE, "opt.iterations": 0},
+    )
+    ctx = solver._create_solver_context(m, d)
+    calls = []
+
+    def record_launch(kernel, *, dim, inputs, outputs, **kwargs):
+      calls.append({"kernel": kernel, "dim": dim, "inputs": inputs, "outputs": outputs, **kwargs})
+
+    with mock.patch.object(solver.wp, "launch", side_effect=record_launch):
+      solver._update_constraint(m, d, ctx)
+
+    qfrc_calls = [call for call in calls if call["outputs"] == [d.qfrc_constraint]]
+    self.assertLen(qfrc_calls, 2)
+    accumulation = qfrc_calls[1]
+    self.assertIs(accumulation["kernel"], solver._update_constraint_init_qfrc_constraint_sparse(False))
+    self.assertEqual(accumulation["dim"], d.nworld)
+    self.assertEqual(accumulation["block_dim"], 32)
+    self.assertEqual(accumulation["inputs"][7], d.njmax)
+    for input_value in accumulation["inputs"]:
+      if hasattr(input_value, "ptr"):
+        self.assertNotEqual(input_value.ptr, d.qfrc_constraint.ptr)
 
 
 def _elliptic_dense_hessian_reference(m, d, ctx):
@@ -1006,10 +1380,12 @@ _FRICTION_CHAIN_XML = """
 
 
 class SolverFastPathTest(parameterized.TestCase):
-  @parameterized.parameters(False, True)
-  def test_fast_path_friction_transitions(self, compact):
+  @parameterized.product(compact=(False, True), sparse=(False, True))
+  def test_fast_path_friction_transitions(self, compact, sparse):
     """qfrc_constraint must stay consistent when friction rows cross linear zones."""
     mjm = mujoco.MjModel.from_xml_string(_FRICTION_CHAIN_XML)
+    if sparse:
+      mjm.opt.jacobian = mujoco.mjtJacobian.mjJAC_SPARSE
     if compact:
       # SLEEP routes every solve through solve_compact, even with nothing asleep
       mjm.opt.enableflags |= mujoco.mjtEnableBit.mjENBL_SLEEP
@@ -1031,11 +1407,21 @@ class SolverFastPathTest(parameterized.TestCase):
       J = d.efc.J.numpy()
       force = d.efc.force.numpy()
       got = d.qfrc_constraint.numpy()
+      rownnz = d.efc.J_rownnz.numpy() if sparse else None
+      rowadr = d.efc.J_rowadr.numpy() if sparse else None
+      colind = d.efc.J_colind.numpy() if sparse else None
       for w in range(nworld):
         n = nefc[w]
         if n == 0:
           continue
-        ref = J[w, :n, : mjm.nv].astype(np.float64).T @ force[w, :n].astype(np.float64)
+        if sparse:
+          ref = np.zeros(mjm.nv, dtype=np.float64)
+          for efcid in range(n):
+            for offset in range(rownnz[w, efcid]):
+              sparseid = rowadr[w, efcid] + offset
+              ref[colind[w, 0, sparseid]] += np.float64(J[w, 0, sparseid]) * np.float64(force[w, efcid])
+        else:
+          ref = J[w, :n, : mjm.nv].astype(np.float64).T @ force[w, :n].astype(np.float64)
         scale = max(np.abs(ref).max(), 1.0)
         max_rel = max(max_rel, np.abs(ref - got[w]).max() / scale)
     self.assertLess(max_rel, 1e-4, f"qfrc_constraint inconsistent with J^T f: rel {max_rel:.3e}")
@@ -1302,6 +1688,42 @@ class CompactSolverTest(absltest.TestCase):
     solver.solve_compact(m, d)
 
     np.testing.assert_allclose(d.qacc.numpy(), baseline_qacc, rtol=1e-3, atol=1e-4)
+
+  def test_production_mapping_is_injective_and_qfrc_is_bitwise_exact(self):
+    _, _, m, d = _put_compact(_COMPACT_CONTACT_XML)
+    self.assertTrue(m.is_sparse)
+    mjw.forward(m, d)
+    baseline_qfrc = d.qfrc_constraint.numpy().copy()
+
+    for tree_awake in ([1, 0, 1], [0, 1, 0], [1, 1, 1]):
+      d.tree_awake = wp.array([tree_awake], dtype=int)
+      island.update_active_dofs(m, d)
+      ncdof = int(d.ncdof.numpy()[0])
+      dof_cdof = d.dof_cdof.numpy()[0, : m.nv]
+      active_dofs = np.flatnonzero(dof_cdof >= 0)
+      compact_ids = dof_cdof[active_dofs]
+      self.assertLen(np.unique(compact_ids), ncdof)
+      np.testing.assert_array_equal(np.sort(compact_ids), np.arange(ncdof, dtype=np.int32))
+      inverse = d.cdof_dof.numpy()[0, :ncdof]
+      np.testing.assert_array_equal(inverse[compact_ids], active_dofs)
+
+    compact_output = d.cqfrc_constraint
+    for input_array in (
+      d.nefc,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.J,
+      d.efc.force,
+      d.dof_cdof,
+    ):
+      self.assertNotEqual(input_array.ptr, compact_output.ptr)
+
+    solver.solve_compact(m, d)
+    np.testing.assert_array_equal(
+      d.qfrc_constraint.numpy().view(np.uint32),
+      baseline_qfrc.view(np.uint32),
+    )
 
   def test_solve_compact_populates_islands(self):
     """When using the compact solver via mjw.solve, island mapping fields are updated."""
