@@ -1189,6 +1189,8 @@ def ccd_split_kernel_builder(
   if producer_min_blocks_per_sm == 0:
     producer_min_blocks_per_sm = min_blocks_per_sm
   ConvexCcdLaunchConfig(min_blocks_per_sm=producer_min_blocks_per_sm).validate(block_dim)
+  epa_min_blocks_per_sm = 9 if geomtype1 == GeomType.MESH and geomtype2 == GeomType.MESH else min_blocks_per_sm
+  ConvexCcdLaunchConfig(min_blocks_per_sm=epa_min_blocks_per_sm).validate(block_dim)
 
   @wp.func
   def write_split_contacts(
@@ -1457,7 +1459,7 @@ def ccd_split_kernel_builder(
         phase_result.ccdid = ccdid
       phase_result_out[collisionid] = phase_result
 
-  @wp.kernel(module="unique", enable_backward=False, launch_bounds=(block_dim, min_blocks_per_sm))
+  @wp.kernel(module="unique", enable_backward=False, launch_bounds=(block_dim, epa_min_blocks_per_sm))
   def ccd_epa_consumer(
     opt_ccd_tolerance: wp.array[float],
     geom_dataid: wp.array2d[int],
@@ -1499,7 +1501,7 @@ def ccd_split_kernel_builder(
     phase_result_out: wp.array(dtype=CcdSplitPhaseResult),
     overflow_out: wp.array[int],
   ):
-    wp.static(min_blocks_per_sm)
+    wp.static(epa_min_blocks_per_sm)
     tid = wp.tid()
     count = wp.min(nccd_in[geomgeomid], naccdmax_in)
     for ccdid in range(tid, count, grid_stride_in):
