@@ -33,6 +33,7 @@ from mujoco_warp import test_data
 from mujoco_warp._src import collision_convex
 from mujoco_warp._src import constraint_allocation
 from mujoco_warp._src.types import ConvexCcdLaunchConfig
+from mujoco_warp._src.types import GeomType
 
 _CUBE_MESH = """
 <asset>
@@ -119,6 +120,22 @@ def _forward_snapshot(data):
 
 
 class ConvexCcdLaunchTest(parameterized.TestCase):
+  def test_phase_split_kernels_use_lean_launches(self):
+    kernels = collision_convex.ccd_split_kernel_builder(
+      GeomType.BOX,
+      GeomType.MESH,
+      35,
+      35,
+      True,
+      52,
+      64,
+      8,
+      True,
+    )
+
+    for kernel in kernels:
+      self.assertIs(kernel.options["grid_stride"], False)
+
   @parameterized.named_parameters(
     ("ascending", (8, 12, 16)),
     ("descending", (16, 12, 8)),

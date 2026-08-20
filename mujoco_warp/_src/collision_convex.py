@@ -55,7 +55,7 @@ from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
 
 # TODO(team): improve compile time to enable backward pass
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 vec_maxconpair = wp.types.vector(length=MJ_MAXCONPAIR, dtype=float)
 mat_maxconpair = wp.types.matrix(shape=(MJ_MAXCONPAIR, 3), dtype=float)
@@ -175,7 +175,7 @@ def ccd_hfield_kernel_builder(
   """Kernel builder for heightfield CCD collisions (no multiccd args)."""
 
   # runs convex collision on a set of geom pairs to recover contact info
-  @wp.kernel(module="unique", enable_backward=False)
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def ccd_hfield_kernel(
     # Model:
     opt_ccd_tolerance: wp.array[float],
@@ -735,9 +735,7 @@ def _validate_ccd_phase_split_envelope(m: Model, d: Data) -> None:
   block_dim = m.block_dim.convex_ccd
   launch_config = m.convex_ccd_launch
   if block_dim != _CCD_PHASE_SPLIT_BLOCK_DIM:
-    raise ValueError(
-      f"{CCD_PHASE_SPLIT_ENV}=1 requires convex_ccd block_dim={_CCD_PHASE_SPLIT_BLOCK_DIM}, got {block_dim}"
-    )
+    raise ValueError(f"{CCD_PHASE_SPLIT_ENV}=1 requires convex_ccd block_dim={_CCD_PHASE_SPLIT_BLOCK_DIM}, got {block_dim}")
   if launch_config.min_blocks_per_sm != _CCD_PHASE_SPLIT_MIN_BLOCKS_PER_SM:
     raise ValueError(
       f"{CCD_PHASE_SPLIT_ENV}=1 requires convex_ccd min_blocks_per_sm="
@@ -1003,7 +1001,7 @@ def ccd_kernel_builder(
       )
 
   # runs convex collision on a set of geom pairs to recover contact info (non-heightfield)
-  @wp.kernel(module="unique", enable_backward=False, launch_bounds=(block_dim, min_blocks_per_sm))
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False, launch_bounds=(block_dim, min_blocks_per_sm))
   def ccd_kernel(
     # Model:
     opt_ccd_tolerance: wp.array[float],
@@ -1373,7 +1371,7 @@ def ccd_split_kernel_builder(
         nacon_out,
       )
 
-  @wp.kernel(module="unique", enable_backward=False, launch_bounds=(block_dim, producer_min_blocks_per_sm))
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False, launch_bounds=(block_dim, producer_min_blocks_per_sm))
   def ccd_gjk_producer(
     opt_ccd_tolerance: wp.array[float],
     geom_type: wp.array[int],
@@ -1485,7 +1483,7 @@ def ccd_split_kernel_builder(
         phase_result.ccdid = ccdid
       phase_result_out[collisionid] = phase_result
 
-  @wp.kernel(module="unique", enable_backward=False, launch_bounds=(block_dim, epa_min_blocks_per_sm))
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False, launch_bounds=(block_dim, epa_min_blocks_per_sm))
   def ccd_epa_consumer(
     opt_ccd_tolerance: wp.array[float],
     geom_dataid: wp.array2d[int],
@@ -1593,7 +1591,7 @@ def ccd_split_kernel_builder(
       phase_result.witness2 = w2
       phase_result_out[collisionid] = phase_result
 
-  @wp.kernel(module="unique", enable_backward=False, launch_bounds=(block_dim, min_blocks_per_sm))
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False, launch_bounds=(block_dim, min_blocks_per_sm))
   def ccd_contact_writer(
     geom_type: wp.array[int],
     geom_condim: wp.array[int],
@@ -1998,9 +1996,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
     g2 = geom_pair[1].value
     count, geomgeomid = _pair_count(g1, g2)
     if g1 != GeomType.HFIELD and g2 != GeomType.HFIELD and count:
-      if use_split_ccd and (
-        (g1 == GeomType.BOX and g2 == GeomType.MESH) or (g1 == GeomType.MESH and g2 == GeomType.MESH)
-      ):
+      if use_split_ccd and ((g1 == GeomType.BOX and g2 == GeomType.MESH) or (g1 == GeomType.MESH and g2 == GeomType.MESH)):
         gjk_k, epa_k, contact_k = ccd_split_kernel_builder(
           g1,
           g2,
