@@ -31,6 +31,21 @@ from mujoco_warp._src.types import MJ_MAX_EPAHORIZON
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import mat63
 
+_ICOSAHEDRON_VERTICES = (
+  (-1.0, 1.61803398875, 0.0),
+  (1.0, 1.61803398875, 0.0),
+  (-1.0, -1.61803398875, 0.0),
+  (1.0, -1.61803398875, 0.0),
+  (0.0, -1.0, 1.61803398875),
+  (0.0, 1.0, 1.61803398875),
+  (0.0, -1.0, -1.61803398875),
+  (0.0, 1.0, -1.61803398875),
+  (1.61803398875, 0.0, -1.0),
+  (1.61803398875, 0.0, 1.0),
+  (-1.61803398875, 0.0, -1.0),
+  (-1.61803398875, 0.0, 1.0),
+)
+
 
 def _geom_dist(
   m: Model,
@@ -303,6 +318,102 @@ def _geom_dist(
 
 class GJKTest(parameterized.TestCase):
   """Tests for GJK/EPA."""
+
+  def test_mesh_graph_support_matches_exhaustive_search(self):
+    vertices = " ".join(str(value) for vertex in _ICOSAHEDRON_VERTICES for value in vertex)
+    _, _, model, _ = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset><mesh name="icosahedron" vertex="{vertices}"/></asset>
+        <worldbody><geom type="mesh" mesh="icosahedron"/></worldbody>
+      </mujoco>
+      """
+    )
+    vertadr = int(model.mesh_vertadr.numpy()[0])
+    vertnum = int(model.mesh_vertnum.numpy()[0])
+    graphadr = int(model.mesh_graphadr.numpy()[0])
+    self.assertGreaterEqual(vertnum, 10)
+    self.assertGreaterEqual(graphadr, 0)
+
+    directions = np.array(
+      [
+        [0.37, 0.53, 0.71],
+        [-0.61, 0.29, 0.73],
+        [0.83, -0.41, 0.19],
+        [-0.47, -0.79, 0.31],
+        [0.23, 0.67, -0.71],
+        [-0.89, 0.17, -0.43],
+        [0.59, -0.73, -0.31],
+        [-0.19, -0.37, -0.91],
+      ],
+      dtype=np.float32,
+    )
+    initial_cached_indices = np.array([-1, 0, 1, 2, 3, 4, 5, 6], dtype=np.int32)
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _mesh_support_kernel(
+      mesh_vertadr: wp.array[int],
+      mesh_vertnum: wp.array[int],
+      mesh_graphadr: wp.array[int],
+      mesh_vert: wp.array[wp.vec3],
+      mesh_graph: wp.array[int],
+      direction: wp.array[wp.vec3],
+      cached_index_in: wp.array[int],
+      point_out: wp.array[wp.vec3],
+      cached_index_out: wp.array[int],
+      vertex_index_out: wp.array[int],
+    ):
+      tid = wp.tid()
+      geom = Geom()
+      geom.pos = wp.vec3(0.0)
+      geom.rot = wp.identity(n=3, dtype=float)
+      geom.margin = 0.0
+      geom.index = cached_index_in[tid]
+      geom.vertadr = mesh_vertadr[0]
+      geom.vertnum = mesh_vertnum[0]
+      geom.graphadr = mesh_graphadr[0]
+      geom.vert = mesh_vert
+      geom.graph = mesh_graph
+
+      result = support(geom, GeomType.MESH, direction[tid])
+      point_out[tid] = result.point
+      cached_index_out[tid] = result.cached_index
+      vertex_index_out[tid] = result.vertex_index
+
+    direction = wp.array(directions, dtype=wp.vec3)
+    cached_index_in = wp.array(initial_cached_indices, dtype=int)
+    point_out = wp.empty(len(directions), dtype=wp.vec3)
+    cached_index_out = wp.empty(len(directions), dtype=int)
+    vertex_index_out = wp.empty(len(directions), dtype=int)
+    wp.launch(
+      _mesh_support_kernel,
+      dim=len(directions),
+      inputs=[
+        model.mesh_vertadr,
+        model.mesh_vertnum,
+        model.mesh_graphadr,
+        model.mesh_vert,
+        model.mesh_graph,
+        direction,
+        cached_index_in,
+      ],
+      outputs=[point_out, cached_index_out, vertex_index_out],
+    )
+
+    mesh_vertices = model.mesh_vert.numpy()[vertadr : vertadr + vertnum]
+    expected_vertex_indices = np.argmax(mesh_vertices @ directions.T, axis=0).astype(np.int32)
+    np.testing.assert_array_equal(vertex_index_out.numpy(), expected_vertex_indices)
+    np.testing.assert_array_equal(point_out.numpy(), mesh_vertices[expected_vertex_indices])
+
+    graph = model.mesh_graph.numpy()
+    num_graph_vertices = int(graph[graphadr])
+    graph_vertex_offset = graphadr + 2 + num_graph_vertices
+    graph_vertex_indices = graph[graph_vertex_offset : graph_vertex_offset + num_graph_vertices]
+    expected_cached_indices = np.array(
+      [np.flatnonzero(graph_vertex_indices == vertex_index)[0] for vertex_index in expected_vertex_indices],
+      dtype=np.int32,
+    )
+    np.testing.assert_array_equal(cached_index_out.numpy(), expected_cached_indices)
 
   def test_spheres_distance(self):
     """Test distance between two spheres."""
