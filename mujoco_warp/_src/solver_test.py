@@ -15,6 +15,7 @@
 
 """Tests for solver functions."""
 
+import dataclasses
 from unittest import mock
 
 import mujoco
@@ -1350,6 +1351,169 @@ class SolverTest(parameterized.TestCase):
 
     self.assertGreater(qfrc[0], 0.0, "early-converged world was zeroed")
     self.assertGreater(qfrc[1], 0.0)
+
+
+class LinesearchJvFusionTest(parameterized.TestCase):
+  @parameterized.named_parameters(
+    ("dense_small", False, 50, SolverType.NEWTON, ConeType.PYRAMIDAL, False, True),
+    ("dense_large", False, 51, SolverType.NEWTON, ConeType.PYRAMIDAL, False, False),
+    ("sparse_newton", True, 64, SolverType.NEWTON, ConeType.PYRAMIDAL, False, True),
+    ("sparse_cg", True, 64, SolverType.CG, ConeType.PYRAMIDAL, False, False),
+    ("sparse_elliptic", True, 64, SolverType.NEWTON, ConeType.ELLIPTIC, False, False),
+    ("sparse_compact", False, 32, SolverType.NEWTON, ConeType.PYRAMIDAL, True, False),
+  )
+  def test_dispatch_matrix(self, sparse, nv, solver_type, cone, compact, expected_fused):
+    m = mock.MagicMock()
+    m.is_sparse = sparse
+    m.nv = nv
+    m.opt.solver = solver_type
+    m.opt.cone = cone
+    d = mock.MagicMock()
+    d.nworld = 2
+    d.njmax = 64
+    ctx = mock.MagicMock()
+    ctx.compact_d_full = mock.MagicMock() if compact else None
+    ctx.compact_m_full = mock.MagicMock(is_sparse=True) if compact else None
+    standalone_kernel = object()
+
+    with (
+      mock.patch.object(solver, "_mul_m_compact_aware"),
+      mock.patch.object(solver, "_linesearch_jv_fused_kernel", return_value=standalone_kernel) as kernel_factory,
+      mock.patch.object(solver.wp, "launch") as launch,
+      mock.patch.object(solver, "_linesearch_iterative") as iterative,
+    ):
+      solver._linesearch(m, d, ctx)
+
+    iterative.assert_called_once_with(m, d, ctx, expected_fused)
+    if expected_fused:
+      kernel_factory.assert_not_called()
+      launch.assert_not_called()
+    else:
+      kernel_factory.assert_called_once()
+      self.assertGreaterEqual(launch.call_count, 1)
+
+  @staticmethod
+  def _many_contact_xml():
+    bodies = []
+    for index in range(12):
+      x = 0.2 * (index % 4)
+      y = 0.2 * (index // 4)
+      bodies.append(
+        f'<body name="sphere{index}" pos="{x:.2f} {y:.2f} 0.04">'
+        f'<freejoint/><geom type="sphere" size="0.05" mass="1"/></body>'
+      )
+    return f"""
+    <mujoco>
+      <option jacobian="sparse" solver="Newton" cone="pyramidal"
+              iterations="4" ls_iterations="4">
+        <flag warmstart="disable"/>
+      </option>
+      <worldbody>
+        <geom name="floor" type="plane" size="2 2 0.1"/>
+        {''.join(bodies)}
+      </worldbody>
+    </mujoco>
+    """
+
+  @staticmethod
+  def _clone_context(ctx):
+    replacements = {}
+    for field in dataclasses.fields(ctx):
+      value = getattr(ctx, field.name)
+      replacements[field.name] = wp.clone(value) if hasattr(value, "numpy") else value
+    return dataclasses.replace(ctx, **replacements)
+
+  @staticmethod
+  def _clone_data(d):
+    return dataclasses.replace(
+      d,
+      qacc=wp.clone(d.qacc),
+      efc=dataclasses.replace(d.efc, Ma=wp.clone(d.efc.Ma)),
+    )
+
+  @staticmethod
+  def _standalone_linesearch(m, d, ctx):
+    skip = ctx.search_unchanged
+    solver._mul_m_compact_aware(m, d, ctx, ctx.mv, ctx.search, skip)
+    wp.launch(
+      solver._linesearch_jv_fused_kernel(True, m.nv, m.nv, False),
+      dim=(d.nworld, d.njmax, 1),
+      inputs=[
+        d.nefc,
+        d.efc.J_rownnz,
+        d.efc.J_rowadr,
+        d.efc.J_colind,
+        d.efc.J,
+        d.dof_cdof,
+        ctx.search,
+        skip,
+      ],
+      outputs=[ctx.jv],
+    )
+    solver._linesearch_iterative(m, d, ctx, False)
+
+  @staticmethod
+  def _fused_linesearch(m, d, ctx):
+    skip = ctx.search_unchanged
+    solver._mul_m_compact_aware(m, d, ctx, ctx.mv, ctx.search, skip)
+    solver._linesearch_iterative(m, d, ctx, True)
+
+  def test_forced_standalone_matches_fused_post_h_snapshot(self):
+    with wp.ScopedDevice("cpu"):
+      _, _, m, d = test_data.fixture(xml=self._many_contact_xml(), nworld=3)
+      self.assertTrue(m.is_sparse)
+      self.assertTrue(solver._use_incremental(m))
+
+      ctx = solver._create_solver_context(m, d)
+      solver.init_context(m, d, ctx, grad=True)
+      self.assertTrue(np.all(d.nefc.numpy() > 32))
+
+      active = wp.zeros(d.nworld, dtype=bool)
+      solver._mul_m_compact_aware(m, d, ctx, ctx.mv, ctx.search, active)
+      wp.launch(
+        solver._linesearch_jv_fused_kernel(True, m.nv, m.nv, False),
+        dim=(d.nworld, d.njmax, 1),
+        inputs=[
+          d.nefc,
+          d.efc.J_rownnz,
+          d.efc.J_rowadr,
+          d.efc.J_colind,
+          d.efc.J,
+          d.dof_cdof,
+          ctx.search,
+          active,
+        ],
+        outputs=[ctx.jv],
+      )
+      ctx.search_unchanged.assign(np.array([False, True, True]))
+      ctx.done.assign(np.array([False, False, True]))
+
+      standalone_d = self._clone_data(d)
+      fused_d = self._clone_data(d)
+      standalone_ctx = self._clone_context(ctx)
+      fused_ctx = self._clone_context(ctx)
+
+      self._standalone_linesearch(m, standalone_d, standalone_ctx)
+      self._fused_linesearch(m, fused_d, fused_ctx)
+      wp.synchronize()
+
+      compared = (
+        ("ctx.mv", standalone_ctx.mv, fused_ctx.mv),
+        ("d.qacc", standalone_d.qacc, fused_d.qacc),
+        ("d.efc.Ma", standalone_d.efc.Ma, fused_d.efc.Ma),
+        ("ctx.Jaref", standalone_ctx.Jaref, fused_ctx.Jaref),
+        ("ctx.jv", standalone_ctx.jv, fused_ctx.jv),
+        ("ctx.quad", standalone_ctx.quad, fused_ctx.quad),
+        ("ctx.alpha", standalone_ctx.alpha, fused_ctx.alpha),
+        ("ctx.improvement", standalone_ctx.improvement, fused_ctx.improvement),
+        ("ctx.ls_exhausted", standalone_ctx.ls_exhausted, fused_ctx.ls_exhausted),
+      )
+      for name, standalone, fused in compared:
+        np.testing.assert_array_equal(
+          standalone.numpy().view(np.uint8),
+          fused.numpy().view(np.uint8),
+          err_msg=name,
+        )
 
 
 _FRICTION_CHAIN_XML = """

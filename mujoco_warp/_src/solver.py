@@ -1478,12 +1478,11 @@ def _linesearch(m: types.Model, d: types.Data, ctx: SolverContext):
   # mv = M @ search (common to both parallel and iterative)
   _mul_m_compact_aware(m, d, ctx, ctx.mv, ctx.search, skip)
 
-  # Fuse jv computation in-kernel for small nv (iterative only, dense only)
-  # Sparse mode requires pre-computed jv since in-kernel uses dense indexing
-  # the sparse-compact J path reads the full model's sparse J structures;
-  # dense full models keep the gathered dense cJ path
+  # Fuse jv into the iterative kernel for small dense models and full-world
+  # sparse incremental Newton. Sparse compact solves retain the gathered full
+  # model J path, while CG and elliptic solves retain standalone jv.
   sc = _sparse_compact(ctx)
-  fuse_jv = m.nv <= 50 and not m.is_sparse and not sc
+  fuse_jv = not sc and ((not m.is_sparse and m.nv <= 50) or (m.is_sparse and _use_incremental(m)))
 
   # jv = J @ search (when not fused into iterative kernel)
   if not fuse_jv:
