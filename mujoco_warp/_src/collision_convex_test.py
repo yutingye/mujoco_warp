@@ -22,13 +22,37 @@ import textwrap
 from unittest import mock
 
 import mujoco
+import numpy as np
 import warp as wp
 from absl.testing import absltest
 from absl.testing import parameterized
 
 import mujoco_warp as mjwarp
+from mujoco_warp import test_data
 from mujoco_warp._src import collision_convex
 from mujoco_warp._src.types import ConvexCcdLaunchConfig
+
+_CUBE_MESH = """
+<asset>
+  <mesh name="cube" scale="0.5 0.5 0.5"
+    vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
+</asset>
+"""
+
+_SPLIT_PARITY_FIXTURES = {
+  "box_mesh": f"""
+  <mujoco>{_CUBE_MESH}<worldbody>
+    <geom type="box" size="0.5 0.5 0.5"/>
+    <body pos="0.8 0 0"><freejoint/><geom type="mesh" mesh="cube"/></body>
+  </worldbody></mujoco>
+  """,
+  "mesh_mesh": f"""
+  <mujoco>{_CUBE_MESH}<worldbody>
+    <geom type="mesh" mesh="cube"/>
+    <body pos="0.8 0 0"><freejoint/><geom type="mesh" mesh="cube"/></body>
+  </worldbody></mujoco>
+  """,
+}
 
 
 class ConvexCcdLaunchTest(parameterized.TestCase):
@@ -119,6 +143,54 @@ class ConvexCcdLaunchTest(parameterized.TestCase):
     self.assertIsInstance(model.convex_ccd_launch, ConvexCcdLaunchConfig)
     self.assertEqual(model.convex_ccd_launch.min_blocks_per_sm, 8)
     self.assertEqual(model.convex_ccd_launch.fixed_grid_stride, 0)
+
+  @parameterized.parameters(("0", False), ("1", True))
+  def test_phase_split_environment_is_strict(self, value, expected):
+    with mock.patch.dict(os.environ, {collision_convex.CCD_PHASE_SPLIT_ENV: value}):
+      self.assertEqual(collision_convex._ccd_phase_split_enabled(), expected)
+
+  def test_phase_split_environment_rejects_unknown_value(self):
+    with mock.patch.dict(os.environ, {collision_convex.CCD_PHASE_SPLIT_ENV: "enabled"}):
+      with self.assertRaisesRegex(ValueError, collision_convex.CCD_PHASE_SPLIT_ENV):
+        collision_convex._ccd_phase_split_enabled()
+
+  @parameterized.named_parameters(*_SPLIT_PARITY_FIXTURES.items())
+  def test_phase_split_matches_monolithic_contacts(self, xml):
+    def collision_snapshot(enabled):
+      with (
+        mock.patch.dict(
+          os.environ,
+          {collision_convex.CCD_PHASE_SPLIT_ENV: "1" if enabled else "0"},
+        ),
+        wp.ScopedDevice("cpu"),
+      ):
+        _, _, model, data = test_data.fixture(xml=xml)
+        mjwarp.collision(model, data)
+        ncon = int(data.nacon.numpy()[0])
+        return {
+          "ncon": ncon,
+          "overflow": data.overflow.numpy().copy(),
+          "dist": data.contact.dist.numpy()[:ncon].copy(),
+          "pos": data.contact.pos.numpy()[:ncon].copy(),
+          "frame": data.contact.frame.numpy()[:ncon].copy(),
+          "includemargin": data.contact.includemargin.numpy()[:ncon].copy(),
+          "friction": data.contact.friction.numpy()[:ncon].copy(),
+          "solref": data.contact.solref.numpy()[:ncon].copy(),
+          "solreffriction": data.contact.solreffriction.numpy()[:ncon].copy(),
+          "solimp": data.contact.solimp.numpy()[:ncon].copy(),
+          "dim": data.contact.dim.numpy()[:ncon].copy(),
+          "geom": data.contact.geom.numpy()[:ncon].copy(),
+          "worldid": data.contact.worldid.numpy()[:ncon].copy(),
+          "type": data.contact.type.numpy()[:ncon].copy(),
+          "geomcollisionid": data.contact.geomcollisionid.numpy()[:ncon].copy(),
+        }
+
+    baseline = collision_snapshot(False)
+    split = collision_snapshot(True)
+    self.assertGreater(baseline["ncon"], 0)
+    self.assertEqual(split.keys(), baseline.keys())
+    for name in baseline:
+      np.testing.assert_array_equal(split[name], baseline[name], err_msg=name)
 
 
 if __name__ == "__main__":
