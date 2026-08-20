@@ -202,6 +202,44 @@ class ConvexCcdLaunchTest(parameterized.TestCase):
 
     self.assertEqual(grid_stride, 1234)
 
+  def test_phase_split_sizes_each_grid_from_its_kernel(self):
+    config = ConvexCcdLaunchConfig()
+    device = mock.Mock(is_cpu=False)
+    gjk_kernel = object()
+    epa_kernel = object()
+    contact_kernel = object()
+    occupancy = {
+      gjk_kernel: (64, 10),
+      epa_kernel: (64, 9),
+      contact_kernel: (64, 8),
+    }
+
+    with mock.patch.object(
+      wp,
+      "get_suggested_block_size",
+      side_effect=lambda kernel, _: occupancy[kernel],
+    ) as suggested_block_size:
+      grids = collision_convex._ccd_split_grid_sizes(
+        gjk_kernel,
+        epa_kernel,
+        contact_kernel,
+        4000,
+        5000,
+        device,
+        64,
+        config,
+      )
+
+    self.assertEqual(grids, (1280, 1152, 1024))
+    self.assertEqual(
+      suggested_block_size.call_args_list,
+      [
+        mock.call(gjk_kernel, device),
+        mock.call(epa_kernel, device),
+        mock.call(contact_kernel, device),
+      ],
+    )
+
   @parameterized.named_parameters(
     ("zero_min_blocks", {"min_blocks_per_sm": 0}, "min_blocks_per_sm"),
     ("boolean_min_blocks", {"min_blocks_per_sm": True}, "min_blocks_per_sm"),

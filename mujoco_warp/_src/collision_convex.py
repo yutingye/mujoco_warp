@@ -1802,6 +1802,24 @@ def _ccd_grid_size(
   return max(1, min(naconmax, _CCD_OVERSUBSCRIBE_WAVES * block_size * min_grid_size))
 
 
+def _ccd_split_grid_sizes(
+  gjk_kernel,
+  epa_kernel,
+  contact_kernel,
+  naccdmax: int,
+  naconmax: int,
+  device,
+  block_dim: int,
+  launch_config: ConvexCcdLaunchConfig,
+) -> tuple[int, int, int]:
+  """Size each split phase from the resources of the kernel that executes it."""
+  return (
+    _ccd_grid_size(gjk_kernel, naconmax, device, block_dim, launch_config),
+    _ccd_grid_size(epa_kernel, naccdmax, device, block_dim, launch_config),
+    _ccd_grid_size(contact_kernel, naconmax, device, block_dim, launch_config),
+  )
+
+
 @event_scope
 def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table: list[tuple[GeomType, GeomType]]):
   """Runs narrowphase collision detection for convex geom pairs.
@@ -2009,8 +2027,11 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           bool(m.opt.warn_overflow),
           _CCD_PHASE_SPLIT_PRODUCER_MIN_BLOCKS_PER_SM,
         )
-        ccd_grid = _ccd_grid_size(
+        gjk_grid, epa_grid, contact_grid = _ccd_split_grid_sizes(
+          gjk_k,
+          epa_k,
           contact_k,
+          d.naccdmax,
           d.naconmax,
           d.ncollision.device,
           m.block_dim.convex_ccd,
@@ -2018,7 +2039,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         )
         wp.launch(
           gjk_k,
-          dim=ccd_grid,
+          dim=gjk_grid,
           block_dim=m.block_dim.convex_ccd,
           inputs=[
             m.opt.ccd_tolerance,
@@ -2047,7 +2068,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
             d.geom_xmat,
             d.naccdmax,
             d.ncollision,
-            ccd_grid,
+            gjk_grid,
             ctx.collision_pair,
             ctx.collision_pairid,
             ctx.collision_worldid,
@@ -2057,7 +2078,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         )
         wp.launch(
           epa_k,
-          dim=ccd_grid,
+          dim=epa_grid,
           block_dim=m.block_dim.convex_ccd,
           inputs=[
             m.opt.ccd_tolerance,
@@ -2084,7 +2105,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
             d.geom_xpos,
             d.geom_xmat,
             d.naccdmax,
-            ccd_grid,
+            epa_grid,
             ctx.collision_pair,
             ctx.collision_pairid,
             ctx.collision_worldid,
@@ -2102,7 +2123,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         )
         wp.launch(
           contact_k,
-          dim=ccd_grid,
+          dim=contact_grid,
           block_dim=m.block_dim.convex_ccd,
           inputs=[
             m.geom_type,
@@ -2141,7 +2162,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
             d.geom_xmat,
             d.naconmax,
             d.ncollision,
-            ccd_grid,
+            contact_grid,
             ctx.collision_pair,
             ctx.collision_pairid,
             ctx.collision_worldid,
