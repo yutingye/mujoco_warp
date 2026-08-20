@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import textwrap
+from types import SimpleNamespace
 from unittest import mock
 
 import mujoco
@@ -30,6 +31,7 @@ from absl.testing import parameterized
 import mujoco_warp as mjwarp
 from mujoco_warp import test_data
 from mujoco_warp._src import collision_convex
+from mujoco_warp._src import constraint_allocation
 from mujoco_warp._src.types import ConvexCcdLaunchConfig
 
 _CUBE_MESH = """
@@ -39,20 +41,81 @@ _CUBE_MESH = """
 </asset>
 """
 
-_SPLIT_PARITY_FIXTURES = {
-  "box_mesh": f"""
+_SPLIT_BOX_MESH_FIXTURE = f"""
   <mujoco>{_CUBE_MESH}<worldbody>
     <geom type="box" size="0.5 0.5 0.5"/>
     <body pos="0.8 0 0"><freejoint/><geom type="mesh" mesh="cube"/></body>
   </worldbody></mujoco>
-  """,
-  "mesh_mesh": f"""
+  """
+_SPLIT_MESH_MESH_FIXTURE = f"""
   <mujoco>{_CUBE_MESH}<worldbody>
     <geom type="mesh" mesh="cube"/>
     <body pos="0.8 0 0"><freejoint/><geom type="mesh" mesh="cube"/></body>
   </worldbody></mujoco>
-  """,
+  """
+_SPLIT_BOTH_HOT_ROLES_FIXTURE = f"""
+<mujoco>{_CUBE_MESH}<worldbody>
+  <body><freejoint/><geom type="box" size="0.5 0.5 0.5"/></body>
+  <body pos="0.4 0 0"><freejoint/><geom type="mesh" mesh="cube"/></body>
+  <body pos="-0.4 0 0"><freejoint/><geom type="mesh" mesh="cube"/></body>
+</worldbody></mujoco>
+"""
+_SPLIT_DETERMINISTIC_FIXTURE = f"""
+<mujoco>
+  <option jacobian="sparse" solver="Newton"/>
+  {_CUBE_MESH}
+  <worldbody>
+    <body><freejoint/><geom type="box" size="0.5 0.5 0.5"/></body>
+    <body pos="0.4 0 0"><freejoint/><geom type="mesh" mesh="cube"/></body>
+    <body pos="-0.4 0 0"><freejoint/><geom type="mesh" mesh="cube"/></body>
+  </worldbody>
+</mujoco>
+"""
+_SPLIT_PARITY_FIXTURES = {
+  "box_mesh": _SPLIT_BOX_MESH_FIXTURE,
+  "mesh_mesh": _SPLIT_MESH_MESH_FIXTURE,
+  "both_hot_roles": _SPLIT_BOTH_HOT_ROLES_FIXTURE,
 }
+
+
+def _contact_snapshot(data):
+  ncon = int(data.nacon.numpy()[0])
+  count = min(ncon, data.naconmax)
+  return {
+    "ncon": ncon,
+    "ncollision": int(data.ncollision.numpy()[0]),
+    "overflow": data.overflow.numpy().copy(),
+    "dist": data.contact.dist.numpy()[:count].copy(),
+    "pos": data.contact.pos.numpy()[:count].copy(),
+    "frame": data.contact.frame.numpy()[:count].copy(),
+    "includemargin": data.contact.includemargin.numpy()[:count].copy(),
+    "friction": data.contact.friction.numpy()[:count].copy(),
+    "solref": data.contact.solref.numpy()[:count].copy(),
+    "solreffriction": data.contact.solreffriction.numpy()[:count].copy(),
+    "solimp": data.contact.solimp.numpy()[:count].copy(),
+    "dim": data.contact.dim.numpy()[:count].copy(),
+    "geom": data.contact.geom.numpy()[:count].copy(),
+    "worldid": data.contact.worldid.numpy()[:count].copy(),
+    "type": data.contact.type.numpy()[:count].copy(),
+    "geomcollisionid": data.contact.geomcollisionid.numpy()[:count].copy(),
+  }
+
+
+def _assert_contact_snapshots_equal(test_case, actual, expected):
+  test_case.assertEqual(actual.keys(), expected.keys())
+  for name in expected:
+    np.testing.assert_array_equal(actual[name], expected[name], err_msg=name)
+
+
+def _forward_snapshot(data):
+  return {
+    "nefc": data.nefc.numpy().copy(),
+    "efc_J": data.efc.J.numpy().copy(),
+    "efc_D": data.efc.D.numpy().copy(),
+    "efc_aref": data.efc.aref.numpy().copy(),
+    "qacc": data.qacc.numpy().copy(),
+    "qfrc_constraint": data.qfrc_constraint.numpy().copy(),
+  }
 
 
 class ConvexCcdLaunchTest(parameterized.TestCase):
@@ -154,6 +217,66 @@ class ConvexCcdLaunchTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, collision_convex.CCD_PHASE_SPLIT_ENV):
         collision_convex._ccd_phase_split_enabled()
 
+  @parameterized.named_parameters(
+    (
+      "block_dim",
+      32,
+      ConvexCcdLaunchConfig(),
+      8,
+      8,
+      "block_dim=64",
+    ),
+    (
+      "minimum_blocks",
+      64,
+      ConvexCcdLaunchConfig(min_blocks_per_sm=9),
+      8,
+      8,
+      "min_blocks_per_sm=8",
+    ),
+    (
+      "fixed_grid_stride",
+      64,
+      ConvexCcdLaunchConfig(fixed_grid_stride=64),
+      8,
+      8,
+      "fixed convex_ccd grid stride",
+    ),
+    (
+      "smaller_compact_queue",
+      64,
+      ConvexCcdLaunchConfig(),
+      7,
+      8,
+      "naccdmax == naconmax",
+    ),
+  )
+  def test_phase_split_rejects_unprofiled_envelope(
+    self,
+    block_dim,
+    launch_config,
+    naccdmax,
+    naconmax,
+    message,
+  ):
+    model = SimpleNamespace(
+      block_dim=SimpleNamespace(convex_ccd=block_dim),
+      convex_ccd_launch=launch_config,
+    )
+    data = SimpleNamespace(naccdmax=naccdmax, naconmax=naconmax)
+
+    with self.assertRaisesRegex(ValueError, message):
+      collision_convex._validate_ccd_phase_split_envelope(model, data)
+
+  def test_phase_split_accepts_profiled_envelope(self):
+    model = SimpleNamespace(
+      block_dim=SimpleNamespace(convex_ccd=64),
+      convex_ccd_launch=ConvexCcdLaunchConfig(),
+    )
+    data = SimpleNamespace(naccdmax=8, naconmax=8)
+
+    collision_convex._validate_ccd_phase_split_envelope(model, data)
+
   @parameterized.named_parameters(*_SPLIT_PARITY_FIXTURES.items())
   def test_phase_split_matches_monolithic_contacts(self, xml):
     def collision_snapshot(enabled):
@@ -166,31 +289,108 @@ class ConvexCcdLaunchTest(parameterized.TestCase):
       ):
         _, _, model, data = test_data.fixture(xml=xml)
         mjwarp.collision(model, data)
-        ncon = int(data.nacon.numpy()[0])
-        return {
-          "ncon": ncon,
-          "overflow": data.overflow.numpy().copy(),
-          "dist": data.contact.dist.numpy()[:ncon].copy(),
-          "pos": data.contact.pos.numpy()[:ncon].copy(),
-          "frame": data.contact.frame.numpy()[:ncon].copy(),
-          "includemargin": data.contact.includemargin.numpy()[:ncon].copy(),
-          "friction": data.contact.friction.numpy()[:ncon].copy(),
-          "solref": data.contact.solref.numpy()[:ncon].copy(),
-          "solreffriction": data.contact.solreffriction.numpy()[:ncon].copy(),
-          "solimp": data.contact.solimp.numpy()[:ncon].copy(),
-          "dim": data.contact.dim.numpy()[:ncon].copy(),
-          "geom": data.contact.geom.numpy()[:ncon].copy(),
-          "worldid": data.contact.worldid.numpy()[:ncon].copy(),
-          "type": data.contact.type.numpy()[:ncon].copy(),
-          "geomcollisionid": data.contact.geomcollisionid.numpy()[:ncon].copy(),
-        }
+        return _contact_snapshot(data)
 
     baseline = collision_snapshot(False)
     split = collision_snapshot(True)
     self.assertGreater(baseline["ncon"], 0)
-    self.assertEqual(split.keys(), baseline.keys())
-    for name in baseline:
-      np.testing.assert_array_equal(split[name], baseline[name], err_msg=name)
+    _assert_contact_snapshots_equal(self, split, baseline)
+
+  @parameterized.named_parameters(
+    ("box_mesh", _SPLIT_BOX_MESH_FIXTURE),
+    ("mesh_mesh", _SPLIT_MESH_MESH_FIXTURE),
+  )
+  def test_phase_split_matches_monolithic_when_contact_output_is_full(self, xml):
+    def collision_snapshot(enabled):
+      with (
+        mock.patch.dict(
+          os.environ,
+          {collision_convex.CCD_PHASE_SPLIT_ENV: "1" if enabled else "0"},
+        ),
+        wp.ScopedDevice("cpu"),
+      ):
+        mjm = mujoco.MjModel.from_xml_string(xml)
+        model = mjwarp.put_model(mjm)
+        data = mjwarp.make_data(mjm, naconmax=1, naccdmax=1)
+        mjwarp.reset_data(model, data)
+        mjwarp.fwd_kinematics(model, data)
+        mjwarp.collision(model, data)
+        return _contact_snapshot(data)
+
+    baseline = collision_snapshot(False)
+    split = collision_snapshot(True)
+    self.assertGreater(baseline["ncon"], baseline["dist"].shape[0])
+    _assert_contact_snapshots_equal(self, split, baseline)
+
+  def test_phase_split_matches_deterministic_constraint_outputs(self):
+    def forward_snapshot(enabled):
+      with (
+        mock.patch.dict(
+          os.environ,
+          {
+            collision_convex.CCD_PHASE_SPLIT_ENV: "1" if enabled else "0",
+            constraint_allocation.CONTACT_ALLOCATION_MODE_ENV: "required",
+          },
+        ),
+        wp.ScopedDevice("cpu"),
+      ):
+        _, _, model, data = test_data.fixture(xml=_SPLIT_DETERMINISTIC_FIXTURE)
+        constraint_allocation.prepare_rigid_contact_allocation_context(model, data)
+        mjwarp.forward(model, data)
+        return _contact_snapshot(data), _forward_snapshot(data)
+
+    baseline_contacts, baseline_forward = forward_snapshot(False)
+    split_contacts, split_forward = forward_snapshot(True)
+    _assert_contact_snapshots_equal(self, split_contacts, baseline_contacts)
+    self.assertEqual(split_forward.keys(), baseline_forward.keys())
+    for name in baseline_forward:
+      np.testing.assert_array_equal(split_forward[name], baseline_forward[name], err_msg=name)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "Skipping test that requires GPU.")
+  def test_phase_split_matches_monolithic_contacts_on_cuda_with_both_hot_roles(self):
+    def collision_snapshot(enabled):
+      with mock.patch.dict(
+        os.environ,
+        {collision_convex.CCD_PHASE_SPLIT_ENV: "1" if enabled else "0"},
+      ):
+        _, _, model, data = test_data.fixture(xml=_SPLIT_BOTH_HOT_ROLES_FIXTURE)
+        mjwarp.collision(model, data)
+        return _contact_snapshot(data)
+
+    baseline = collision_snapshot(False)
+    split = collision_snapshot(True)
+    self.assertGreater(baseline["ncon"], 0)
+    _assert_contact_snapshots_equal(self, split, baseline)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "Skipping test that requires GPU.")
+  def test_phase_split_replays_from_cuda_graph_with_both_hot_roles(self):
+    with mock.patch.dict(os.environ, {collision_convex.CCD_PHASE_SPLIT_ENV: "1"}):
+      mujoco_model, _, model, data = test_data.fixture(xml=_SPLIT_BOTH_HOT_ROLES_FIXTURE)
+      mjwarp.collision(model, data)
+
+      with wp.ScopedCapture() as capture:
+        mjwarp.collision(model, data)
+
+      wp.capture_launch(capture.graph)
+      first = _contact_snapshot(data)
+
+      initial_qpos = data.qpos.numpy().copy()
+      separated_qpos = initial_qpos.copy()
+      for joint_id in (1, 2):
+        separated_qpos[0, mujoco_model.jnt_qposadr[joint_id]] += 10.0 * joint_id
+      wp.copy(data.qpos, wp.array(separated_qpos, dtype=data.qpos.dtype, device=data.qpos.device))
+      mjwarp.fwd_kinematics(model, data)
+      wp.capture_launch(capture.graph)
+      separated = _contact_snapshot(data)
+
+      wp.copy(data.qpos, wp.array(initial_qpos, dtype=data.qpos.dtype, device=data.qpos.device))
+      mjwarp.fwd_kinematics(model, data)
+      wp.capture_launch(capture.graph)
+      restored = _contact_snapshot(data)
+
+    self.assertGreater(first["ncon"], 0)
+    self.assertEqual(separated["ncon"], 0)
+    _assert_contact_snapshots_equal(self, restored, first)
 
 
 if __name__ == "__main__":

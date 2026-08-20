@@ -718,6 +718,9 @@ def ccd_hfield_kernel_builder(
 
 _CCD_OVERSUBSCRIBE_WAVES = 2
 CCD_PHASE_SPLIT_ENV = "MUJOCO_WARP_EXPERIMENTAL_CCD_PHASE_SPLIT"
+_CCD_PHASE_SPLIT_BLOCK_DIM = 64
+_CCD_PHASE_SPLIT_MIN_BLOCKS_PER_SM = 8
+_CCD_PHASE_SPLIT_PRODUCER_MIN_BLOCKS_PER_SM = 9
 
 
 def _ccd_phase_split_enabled() -> bool:
@@ -725,6 +728,29 @@ def _ccd_phase_split_enabled() -> bool:
   if value not in ("0", "1"):
     raise ValueError(f"{CCD_PHASE_SPLIT_ENV}={value!r} is invalid; expected '0' or '1'")
   return value == "1"
+
+
+def _validate_ccd_phase_split_envelope(m: Model, d: Data) -> None:
+  """Reject split configurations outside the profiled launch/capacity envelope."""
+  block_dim = m.block_dim.convex_ccd
+  launch_config = m.convex_ccd_launch
+  if block_dim != _CCD_PHASE_SPLIT_BLOCK_DIM:
+    raise ValueError(
+      f"{CCD_PHASE_SPLIT_ENV}=1 requires convex_ccd block_dim={_CCD_PHASE_SPLIT_BLOCK_DIM}, got {block_dim}"
+    )
+  if launch_config.min_blocks_per_sm != _CCD_PHASE_SPLIT_MIN_BLOCKS_PER_SM:
+    raise ValueError(
+      f"{CCD_PHASE_SPLIT_ENV}=1 requires convex_ccd min_blocks_per_sm="
+      f"{_CCD_PHASE_SPLIT_MIN_BLOCKS_PER_SM}, got {launch_config.min_blocks_per_sm}"
+    )
+  if launch_config.fixed_grid_stride:
+    raise ValueError(f"{CCD_PHASE_SPLIT_ENV}=1 does not support a fixed convex_ccd grid stride")
+  if d.naccdmax != d.naconmax:
+    raise ValueError(
+      f"{CCD_PHASE_SPLIT_ENV}=1 requires naccdmax == naconmax so the compact queue is not smaller "
+      f"than contact capacity, "
+      f"got {d.naccdmax} != {d.naconmax}"
+    )
 
 
 @wp.struct
@@ -1959,6 +1985,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
   split_gjk_result = None
   split_phase_result = None
   if use_split_ccd and nboxmesh + nmeshmesh > 0:
+    _validate_ccd_phase_split_envelope(m, d)
     # The final writer traverses the original candidate order, while only penetrating pairs
     # occupy the larger GJK queue. Buffers are reused by immediate same-stream role launches.
     split_epa_collisionid = wp.empty(shape=d.naccdmax, dtype=int)
@@ -1984,7 +2011,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           m.block_dim.convex_ccd,
           m.convex_ccd_launch.min_blocks_per_sm,
           bool(m.opt.warn_overflow),
-          9,
+          _CCD_PHASE_SPLIT_PRODUCER_MIN_BLOCKS_PER_SM,
         )
         ccd_grid = _ccd_grid_size(
           contact_k,
