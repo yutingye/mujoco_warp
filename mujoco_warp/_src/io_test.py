@@ -1146,6 +1146,20 @@ class IOTest(parameterized.TestCase):
 
     self.assertEqual(m.opt.contact_sensor_maxmatch, 5)
 
+  @parameterized.parameters(
+    ("", False),
+    ("<contact/>", False),
+    ('<contact reduce="netforce"/>', False),
+    ('<contact reduce="mindist"/>', True),
+    ('<contact reduce="maxforce"/>', True),
+    ('<contact reduce="netforce"/><contact reduce="mindist"/>', True),
+  )
+  def test_contact_sensor_needs_sort(self, sensors, expected):
+    mjm = mujoco.MjModel.from_xml_string(f"<mujoco><sensor>{sensors}</sensor></mujoco>")
+    m = mjwarp.put_model(mjm)
+
+    self.assertEqual(m.sensor_contact_needs_sort, expected)
+
   def test_set_const_qpos0_modification(self):
     """Test set_const recomputes fields after qpos0 modification."""
     mjm, mjd, m, d = test_data.fixture(

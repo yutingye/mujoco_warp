@@ -2602,10 +2602,12 @@ def sensor_acc(m: Model, d: Data):
   sensor_contact_direction = wp.empty((d.nworld, m.nsensorcontact, m.opt.contact_sensor_maxmatch), dtype=float)
   if m.nsensorcontact:
     sensor_contact_criteria = wp.empty((d.nworld, m.nsensorcontact, m.opt.contact_sensor_maxmatch), dtype=float)
-    # TODO(team): fill_ operations in one kernel?
     sensor_contact_nmatch.fill_(0)
-    sensor_contact_matchid.fill_(-1)
-    sensor_contact_criteria.fill_(1.0e32)
+    if m.sensor_contact_needs_sort:
+      # Sorting consumes the full fixed-width tile, so unused entries need
+      # sentinel values. Unsorted reductions read only the matched prefix.
+      sensor_contact_matchid.fill_(-1)
+      sensor_contact_criteria.fill_(1.0e32)
 
     wp.launch(
       _contact_match,
@@ -2642,14 +2644,14 @@ def sensor_acc(m: Model, d: Data):
       outputs=[d.overflow, sensor_contact_nmatch, sensor_contact_matchid, sensor_contact_criteria, sensor_contact_direction],
     )
 
-    # sorting
-    wp.launch_tiled(
-      _contact_sort(m.opt.contact_sensor_maxmatch),
-      dim=(d.nworld, m.sensor_contact_adr.size),
-      inputs=[m.sensor_intprm, m.sensor_contact_adr, sensor_contact_nmatch, sensor_contact_matchid, sensor_contact_criteria],
-      outputs=[sensor_contact_matchid],
-      block_dim=m.block_dim.contact_sort,
-    )
+    if m.sensor_contact_needs_sort:
+      wp.launch_tiled(
+        _contact_sort(m.opt.contact_sensor_maxmatch),
+        dim=(d.nworld, m.sensor_contact_adr.size),
+        inputs=[m.sensor_intprm, m.sensor_contact_adr, sensor_contact_nmatch, sensor_contact_matchid, sensor_contact_criteria],
+        outputs=[sensor_contact_matchid],
+        block_dim=m.block_dim.contact_sort,
+      )
 
   if m.sensor_rne_postconstraint:
     smooth.rne_postconstraint(m, d)

@@ -1373,6 +1373,7 @@ class Model:
                       geom distance sensors
     nsensortaxel: number of taxels in all tactile sensors
     nsensorcontact: number of contact sensors
+    sensor_contact_needs_sort: whether any contact sensor uses a sorted reduction
     nrangefinder: number of rangefinder sensors
     nmaxcondim: maximum condim across geoms, pairs, and flexes
     nmaxpyramid: maximum number of pyramid directions
@@ -1857,6 +1858,7 @@ class Model:
   nsensorcollision: int
   nsensortaxel: int
   nsensorcontact: int
+  sensor_contact_needs_sort: bool
   nrangefinder: int
   nmaxcondim: int
   nmaxpyramid: int

@@ -15,6 +15,8 @@
 
 """Tests for sensor functions."""
 
+from unittest import mock
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -536,8 +538,12 @@ class SensorTest(parameterized.TestCase):
 
     _, mjd, m, d = test_data.fixture(xml=_MJCF, keyframe=0)
 
+    self.assertTrue(m.sensor_contact_needs_sort)
+
     d.sensordata.zero_()
-    mjw.sensor_acc(m, d)
+    with mock.patch.object(wp, "launch_tiled", wraps=wp.launch_tiled) as launch_tiled:
+      mjw.sensor_acc(m, d)
+    launch_tiled.assert_called_once()
 
     sensordata = d.sensordata.numpy()[0]
     _assert_eq(sensordata, mjd.sensordata, "sensordata")
@@ -579,7 +585,10 @@ class SensorTest(parameterized.TestCase):
     _, _, m, d = test_data.fixture(xml=_MJCF, keyframe=0)
 
     d.sensordata.zero_()
-    mjw.sensor_acc(m, d)
+    self.assertTrue(m.sensor_contact_needs_sort)
+    with mock.patch.object(wp, "launch_tiled", wraps=wp.launch_tiled) as launch_tiled:
+      mjw.sensor_acc(m, d)
+    launch_tiled.assert_called_once()
 
     _assert_eq(d.sensordata.numpy()[0], np.array([4, 4, 4, 2, 1, 0, 1]), "found")
 
@@ -614,7 +623,10 @@ class SensorTest(parameterized.TestCase):
     _, _, m, d = test_data.fixture(xml=_MJCF, keyframe=0)
 
     d.sensordata.fill_(wp.inf)
-    mjw.sensor_acc(m, d)
+    self.assertFalse(m.sensor_contact_needs_sort)
+    with mock.patch.object(wp, "launch_tiled", wraps=wp.launch_tiled) as launch_tiled:
+      mjw.sensor_acc(m, d)
+    launch_tiled.assert_not_called()
 
     _assert_eq(d.nacon.numpy()[0], 2, "nacon")
     _assert_eq(d.sensordata.numpy()[0], 0, "found")
@@ -644,7 +656,10 @@ class SensorTest(parameterized.TestCase):
     )
 
     d.sensordata.zero_()
-    mjw.sensor_acc(m, d)
+    self.assertTrue(m.sensor_contact_needs_sort)
+    with mock.patch.object(wp, "launch_tiled", wraps=wp.launch_tiled) as launch_tiled:
+      mjw.sensor_acc(m, d)
+    launch_tiled.assert_called_once()
 
     _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
 
@@ -673,7 +688,10 @@ class SensorTest(parameterized.TestCase):
     )
 
     d.sensordata.zero_()
-    mjw.sensor_acc(m, d)
+    self.assertFalse(m.sensor_contact_needs_sort)
+    with mock.patch.object(wp, "launch_tiled", wraps=wp.launch_tiled) as launch_tiled:
+      mjw.sensor_acc(m, d)
+    launch_tiled.assert_not_called()
     sensordata = d.sensordata.numpy()[0]
     _assert_eq(sensordata, mjd.sensordata, "sensordata")
     self.assertTrue(sensordata.any())  # check that sensordata is not empty
