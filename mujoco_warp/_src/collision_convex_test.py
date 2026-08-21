@@ -31,6 +31,7 @@ from absl.testing import parameterized
 import mujoco_warp as mjwarp
 from mujoco_warp import test_data
 from mujoco_warp._src import collision_convex
+from mujoco_warp._src import collision_gjk
 from mujoco_warp._src import constraint_allocation
 from mujoco_warp._src.types import ConvexCcdLaunchConfig
 from mujoco_warp._src.types import GeomType
@@ -54,6 +55,15 @@ _SPLIT_MESH_MESH_FIXTURE = f"""
     <body pos="0.8 0 0"><freejoint/><geom type="mesh" mesh="cube"/></body>
   </worldbody></mujoco>
   """
+_SPLIT_GRAPH_MESH_MESH_FIXTURE = """
+<mujoco>
+  <asset><mesh name="sphere" builtin="sphere" params="0"/></asset>
+  <worldbody>
+    <geom type="mesh" mesh="sphere"/>
+    <body pos="0.5 0 0"><freejoint/><geom type="mesh" mesh="sphere"/></body>
+  </worldbody>
+</mujoco>
+"""
 _SPLIT_BOTH_HOT_ROLES_FIXTURE = f"""
 <mujoco>{_CUBE_MESH}<worldbody>
   <body><freejoint/><geom type="box" size="0.5 0.5 0.5"/></body>
@@ -77,6 +87,26 @@ _SPLIT_PARITY_FIXTURES = {
   "mesh_mesh": _SPLIT_MESH_MESH_FIXTURE,
   "both_hot_roles": _SPLIT_BOTH_HOT_ROLES_FIXTURE,
 }
+
+
+@wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+def _epa_closest_face_warp_test_kernel(
+  face: wp.array2d[int],
+  norm2: wp.array2d[float],
+  count: int,
+  selected_face: wp.array[int],
+  selected_norm2: wp.array[float],
+):
+  tid = wp.tid()
+  tileid = tid // collision_convex._MESH_EPA_SUBWARP_WIDTH
+  lane = tid % collision_convex._MESH_EPA_SUBWARP_WIDTH
+  polytope = collision_gjk.Polytope()
+  polytope.face = face[tileid]
+  polytope.face_norm2 = norm2[tileid]
+  choice = collision_gjk._epa_closest_face_warp(polytope, count, lane)
+  if lane == 0:
+    selected_face[tileid] = choice.faceid
+    selected_norm2[tileid] = choice.norm2
 
 
 def _contact_snapshot(data):
@@ -122,8 +152,8 @@ def _forward_snapshot(data):
 class ConvexCcdLaunchTest(parameterized.TestCase):
   def test_phase_split_kernels_use_lean_launches(self):
     kernels = collision_convex.ccd_split_kernel_builder(
-      GeomType.BOX,
-      GeomType.MESH,
+      GeomType.BOX.value,
+      GeomType.MESH.value,
       35,
       35,
       True,
@@ -135,6 +165,43 @@ class ConvexCcdLaunchTest(parameterized.TestCase):
 
     for kernel in kernels:
       self.assertIs(kernel.options["grid_stride"], False)
+
+  def test_mesh_epa_warp_kernel_uses_subwarps_and_occupancy_bound(self):
+    kernel = collision_convex.ccd_mesh_epa_warp_kernel_builder(35, 56, True)
+
+    self.assertIs(kernel.options["grid_stride"], False)
+    self.assertEqual(
+      kernel.options["launch_bounds"],
+      (
+        collision_convex._MESH_EPA_WARP_BLOCK_DIM,
+        collision_convex._MESH_EPA_WARP_MIN_BLOCKS_PER_SM,
+      ),
+    )
+
+  @parameterized.parameters(
+    (1, 4, 1),
+    (3, 4, 1),
+    (4, 4, 1),
+    (5, 8, 2),
+    (1728, 1728, 432),
+  )
+  def test_mesh_epa_subwarp_launch_shape(self, ccd_grid, launch_dim, worker_count):
+    self.assertEqual(
+      collision_convex._mesh_epa_subwarp_launch_shape(ccd_grid),
+      (launch_dim, worker_count),
+    )
+
+  def test_mesh_epa_subwarp_launch_shape_rejects_nonpositive_grid(self):
+    with self.assertRaisesRegex(ValueError, "ccd_grid must be positive"):
+      collision_convex._mesh_epa_subwarp_launch_shape(0)
+
+  @parameterized.parameters((1, 1), (2, 1), (432, 288), (27648, 18432))
+  def test_mesh_epa_cooperative_limit(self, worker_count, expected):
+    self.assertEqual(collision_convex._mesh_epa_cooperative_limit(worker_count), expected)
+
+  def test_mesh_epa_cooperative_limit_rejects_nonpositive_count(self):
+    with self.assertRaisesRegex(ValueError, "worker_count must be positive"):
+      collision_convex._mesh_epa_cooperative_limit(0)
 
   @parameterized.named_parameters(
     ("ascending", (8, 12, 16)),
@@ -233,6 +300,46 @@ class ConvexCcdLaunchTest(parameterized.TestCase):
     with mock.patch.dict(os.environ, {collision_convex.CCD_PHASE_SPLIT_ENV: "enabled"}):
       with self.assertRaisesRegex(ValueError, collision_convex.CCD_PHASE_SPLIT_ENV):
         collision_convex._ccd_phase_split_enabled()
+
+  @parameterized.parameters(("0", False), ("1", True))
+  def test_mesh_epa_warp_environment_is_strict(self, value, expected):
+    with mock.patch.dict(os.environ, {collision_convex.MESH_EPA_WARP_COOPERATIVE_ENV: value}):
+      self.assertEqual(collision_convex._mesh_epa_warp_cooperative_enabled(), expected)
+
+  def test_mesh_epa_warp_environment_rejects_unknown_value(self):
+    with mock.patch.dict(os.environ, {collision_convex.MESH_EPA_WARP_COOPERATIVE_ENV: "enabled"}):
+      with self.assertRaisesRegex(ValueError, collision_convex.MESH_EPA_WARP_COOPERATIVE_ENV):
+        collision_convex._mesh_epa_warp_cooperative_enabled()
+
+  def test_mesh_epa_warp_requires_phase_split(self):
+    with (
+      mock.patch.dict(
+        os.environ,
+        {
+          collision_convex.CCD_PHASE_SPLIT_ENV: "0",
+          collision_convex.MESH_EPA_WARP_COOPERATIVE_ENV: "1",
+        },
+      ),
+      wp.ScopedDevice("cpu"),
+    ):
+      _, _, model, data = test_data.fixture(xml=_SPLIT_MESH_MESH_FIXTURE)
+      with self.assertRaisesRegex(ValueError, collision_convex.CCD_PHASE_SPLIT_ENV):
+        mjwarp.collision(model, data)
+
+  def test_mesh_epa_warp_requires_cuda(self):
+    with (
+      mock.patch.dict(
+        os.environ,
+        {
+          collision_convex.CCD_PHASE_SPLIT_ENV: "1",
+          collision_convex.MESH_EPA_WARP_COOPERATIVE_ENV: "1",
+        },
+      ),
+      wp.ScopedDevice("cpu"),
+    ):
+      _, _, model, data = test_data.fixture(xml=_SPLIT_MESH_MESH_FIXTURE)
+      with self.assertRaisesRegex(ValueError, "requires a CUDA device"):
+        mjwarp.collision(model, data)
 
   @parameterized.named_parameters(
     (
@@ -379,9 +486,113 @@ class ConvexCcdLaunchTest(parameterized.TestCase):
     self.assertGreater(baseline["ncon"], 0)
     _assert_contact_snapshots_equal(self, split, baseline)
 
+  @parameterized.named_parameters(
+    ("cube", _SPLIT_MESH_MESH_FIXTURE),
+    ("graph_backed", _SPLIT_GRAPH_MESH_MESH_FIXTURE),
+  )
   @absltest.skipIf(not wp.get_device().is_cuda, "Skipping test that requires GPU.")
-  def test_phase_split_replays_from_cuda_graph_with_both_hot_roles(self):
-    with mock.patch.dict(os.environ, {collision_convex.CCD_PHASE_SPLIT_ENV: "1"}):
+  def test_mesh_epa_warp_matches_scalar_phase_split_contacts_on_cuda(self, xml):
+    def collision_snapshot(enabled):
+      with mock.patch.dict(
+        os.environ,
+        {
+          collision_convex.CCD_PHASE_SPLIT_ENV: "1",
+          collision_convex.MESH_EPA_WARP_COOPERATIVE_ENV: "1" if enabled else "0",
+        },
+      ):
+        _, _, model, data = test_data.fixture(xml=xml)
+        if xml == _SPLIT_GRAPH_MESH_MESH_FIXTURE:
+          self.assertGreaterEqual(int(model.mesh_vertnum.numpy()[0]), 10)
+          self.assertGreaterEqual(int(model.mesh_graphadr.numpy()[0]), 0)
+        mjwarp.collision(model, data)
+        return _contact_snapshot(data)
+
+    scalar = collision_snapshot(False)
+    cooperative = collision_snapshot(True)
+    self.assertGreater(scalar["ncon"], 0)
+    _assert_contact_snapshots_equal(self, cooperative, scalar)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "Skipping test that requires GPU.")
+  def test_mesh_epa_warp_matches_scalar_with_partial_subwarp_capacity(self):
+    def collision_snapshot(enabled):
+      with mock.patch.dict(
+        os.environ,
+        {
+          collision_convex.CCD_PHASE_SPLIT_ENV: "1",
+          collision_convex.MESH_EPA_WARP_COOPERATIVE_ENV: "1" if enabled else "0",
+        },
+      ):
+        mjm = mujoco.MjModel.from_xml_string(_SPLIT_MESH_MESH_FIXTURE)
+        model = mjwarp.put_model(mjm)
+        data = mjwarp.make_data(mjm, naconmax=1, naccdmax=1)
+        mjwarp.reset_data(model, data)
+        mjwarp.fwd_kinematics(model, data)
+        mjwarp.collision(model, data)
+        return _contact_snapshot(data)
+
+    scalar = collision_snapshot(False)
+    cooperative = collision_snapshot(True)
+    self.assertGreater(scalar["ncon"], scalar["dist"].shape[0])
+    _assert_contact_snapshots_equal(self, cooperative, scalar)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "Skipping test that requires GPU.")
+  def test_mesh_epa_warp_falls_back_to_scalar_for_dense_queue(self):
+    def collision_snapshot(enabled):
+      with mock.patch.dict(
+        os.environ,
+        {
+          collision_convex.CCD_PHASE_SPLIT_ENV: "1",
+          collision_convex.MESH_EPA_WARP_COOPERATIVE_ENV: "1" if enabled else "0",
+        },
+      ):
+        mjm = mujoco.MjModel.from_xml_string(_SPLIT_MESH_MESH_FIXTURE)
+        model = mjwarp.put_model(mjm)
+        data = mjwarp.make_data(mjm, nworld=4, naconmax=4, naccdmax=4)
+        mjwarp.reset_data(model, data)
+        mjwarp.fwd_kinematics(model, data)
+        mjwarp.collision(model, data)
+        return _contact_snapshot(data)
+
+    scalar = collision_snapshot(False)
+    adaptive = collision_snapshot(True)
+    self.assertGreater(scalar["ncon"], scalar["dist"].shape[0])
+    _assert_contact_snapshots_equal(self, adaptive, scalar)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "Skipping test that requires GPU.")
+  def test_mesh_epa_warp_face_choice_preserves_scalar_order(self):
+    face = np.zeros((2, 64), dtype=np.int32)
+    norm2 = np.full((2, 64), np.finfo(np.float32).max, dtype=np.float32)
+    face[0, 0] = np.array(0x80000000, dtype=np.uint32).view(np.int32)
+    face[0, 2] = 0x40000000
+    norm2[0, 0] = -10.0
+    norm2[0, 1] = 2.0
+    norm2[0, 2] = -9.0
+    norm2[0, 3] = np.nan
+    norm2[0, 32] = 2.0
+
+    selected_face = wp.empty(2, dtype=int)
+    selected_norm2 = wp.empty(2, dtype=float)
+    wp.launch(
+      _epa_closest_face_warp_test_kernel,
+      dim=2 * collision_convex._MESH_EPA_SUBWARP_WIDTH,
+      block_dim=collision_convex._MESH_EPA_WARP_BLOCK_DIM,
+      inputs=[wp.array(face), wp.array(norm2), 64],
+      outputs=[selected_face, selected_norm2],
+    )
+
+    np.testing.assert_array_equal(selected_face.numpy(), np.array([1, 2147483647], dtype=np.int32))
+    self.assertEqual(selected_norm2.numpy()[0], 2.0)
+
+  @parameterized.named_parameters(("scalar", False), ("cooperative_mesh_epa", True))
+  @absltest.skipIf(not wp.get_device().is_cuda, "Skipping test that requires GPU.")
+  def test_phase_split_replays_from_cuda_graph_with_both_hot_roles(self, cooperative_mesh_epa):
+    with mock.patch.dict(
+      os.environ,
+      {
+        collision_convex.CCD_PHASE_SPLIT_ENV: "1",
+        collision_convex.MESH_EPA_WARP_COOPERATIVE_ENV: "1" if cooperative_mesh_epa else "0",
+      },
+    ):
       mujoco_model, _, model, data = test_data.fixture(xml=_SPLIT_BOTH_HOT_ROLES_FIXTURE)
       mjwarp.collision(model, data)
 

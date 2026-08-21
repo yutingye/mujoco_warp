@@ -29,6 +29,7 @@ from mujoco_warp._src.collision_core import write_contact
 from mujoco_warp._src.collision_gjk import GJKResult
 from mujoco_warp._src.collision_gjk import ccd
 from mujoco_warp._src.collision_gjk import epa_phase
+from mujoco_warp._src.collision_gjk import epa_phase_mesh_warp
 from mujoco_warp._src.collision_gjk import gjk_phase
 from mujoco_warp._src.collision_gjk import multicontact
 from mujoco_warp._src.collision_gjk import support
@@ -718,9 +719,15 @@ def ccd_hfield_kernel_builder(
 
 _CCD_OVERSUBSCRIBE_WAVES = 2
 CCD_PHASE_SPLIT_ENV = "MUJOCO_WARP_EXPERIMENTAL_CCD_PHASE_SPLIT"
+MESH_EPA_WARP_COOPERATIVE_ENV = "MUJOCO_WARP_EXPERIMENTAL_MESH_EPA_WARP_COOPERATIVE"
 _CCD_PHASE_SPLIT_BLOCK_DIM = 64
 _CCD_PHASE_SPLIT_MIN_BLOCKS_PER_SM = 8
 _CCD_PHASE_SPLIT_PRODUCER_MIN_BLOCKS_PER_SM = 9
+_MESH_EPA_WARP_BLOCK_DIM = 64
+_MESH_EPA_SUBWARP_WIDTH = 4
+_MESH_EPA_WARP_MIN_BLOCKS_PER_SM = 9
+_MESH_EPA_COOPERATIVE_WORKER_NUMERATOR = 2
+_MESH_EPA_COOPERATIVE_WORKER_DENOMINATOR = 3
 
 
 def _ccd_phase_split_enabled() -> bool:
@@ -728,6 +735,31 @@ def _ccd_phase_split_enabled() -> bool:
   if value not in ("0", "1"):
     raise ValueError(f"{CCD_PHASE_SPLIT_ENV}={value!r} is invalid; expected '0' or '1'")
   return value == "1"
+
+
+def _mesh_epa_warp_cooperative_enabled() -> bool:
+  value = os.environ.get(MESH_EPA_WARP_COOPERATIVE_ENV, "0")
+  if value not in ("0", "1"):
+    raise ValueError(f"{MESH_EPA_WARP_COOPERATIVE_ENV}={value!r} is invalid; expected '0' or '1'")
+  return value == "1"
+
+
+def _mesh_epa_subwarp_launch_shape(ccd_grid: int) -> tuple[int, int]:
+  """Return a complete-subgroup launch width and its logical worker count."""
+  if ccd_grid < 1:
+    raise ValueError("ccd_grid must be positive")
+  worker_count = (ccd_grid + _MESH_EPA_SUBWARP_WIDTH - 1) // _MESH_EPA_SUBWARP_WIDTH
+  return worker_count * _MESH_EPA_SUBWARP_WIDTH, worker_count
+
+
+def _mesh_epa_cooperative_limit(worker_count: int) -> int:
+  """Leave pair-level concurrency headroom near a saturated EPA queue."""
+  if worker_count < 1:
+    raise ValueError("worker_count must be positive")
+  return max(
+    1,
+    worker_count * _MESH_EPA_COOPERATIVE_WORKER_NUMERATOR // _MESH_EPA_COOPERATIVE_WORKER_DENOMINATOR,
+  )
 
 
 def _validate_ccd_phase_split_envelope(m: Model, d: Data) -> None:
@@ -1207,6 +1239,7 @@ def ccd_split_kernel_builder(
   min_blocks_per_sm: int,
   warn_overflow: bool,
   producer_min_blocks_per_sm: int = 0,
+  skip_light_mesh_epa_queue: bool = False,
 ):
   """Build separate GJK, EPA, and contact kernels for profiled convex roles."""
   ConvexCcdLaunchConfig(min_blocks_per_sm=min_blocks_per_sm).validate(block_dim)
@@ -1510,6 +1543,7 @@ def ccd_split_kernel_builder(
     geom_xmat_in: wp.array2d[wp.mat33],
     naccdmax_in: int,
     grid_stride_in: int,
+    light_mesh_epa_limit_in: int,
     collision_pair_in: wp.array[wp.vec2i],
     collision_pairid_in: wp.array[wp.vec2i],
     collision_worldid_in: wp.array[int],
@@ -1528,6 +1562,9 @@ def ccd_split_kernel_builder(
     wp.static(epa_min_blocks_per_sm)
     tid = wp.tid()
     count = wp.min(nccd_in[geomgeomid], naccdmax_in)
+    if wp.static(skip_light_mesh_epa_queue):
+      if count <= light_mesh_epa_limit_in:
+        count = 0
     for ccdid in range(tid, count, grid_stride_in):
       collisionid = epa_collisionid_in[ccdid]
       geoms = collision_pair_in[collisionid]
@@ -1780,6 +1817,136 @@ def ccd_split_kernel_builder(
   return ccd_gjk_producer, ccd_epa_consumer, ccd_contact_writer
 
 
+@cache_kernel
+def ccd_mesh_epa_warp_kernel_builder(
+  epa_iterations: int,
+  geomgeomid: int,
+  warn_overflow: bool,
+):
+  """Build the cooperative tiled EPA consumer for the mesh-mesh split role."""
+
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    grid_stride=False,
+    launch_bounds=(_MESH_EPA_WARP_BLOCK_DIM, _MESH_EPA_WARP_MIN_BLOCKS_PER_SM),
+  )
+  def ccd_mesh_epa_warp_consumer(
+    opt_ccd_tolerance: wp.array[float],
+    geom_dataid: wp.array2d[int],
+    geom_size: wp.array2d[wp.vec3],
+    geom_margin: wp.array2d[float],
+    geom_gap: wp.array2d[float],
+    mesh_vertadr: wp.array[int],
+    mesh_vertnum: wp.array[int],
+    mesh_graphadr: wp.array[int],
+    mesh_vert: wp.array[wp.vec3],
+    mesh_graph: wp.array[int],
+    mesh_polynum: wp.array[int],
+    mesh_polyadr: wp.array[int],
+    mesh_polynormal: wp.array[wp.vec3],
+    mesh_polyvertadr: wp.array[int],
+    mesh_polyvertnum: wp.array[int],
+    mesh_polyvert: wp.array[int],
+    mesh_polymapadr: wp.array[int],
+    mesh_polymapnum: wp.array[int],
+    mesh_polymap: wp.array[int],
+    pair_margin: wp.array2d[float],
+    pair_gap: wp.array2d[float],
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xmat_in: wp.array2d[wp.mat33],
+    naccdmax_in: int,
+    epa_worker_count_in: int,
+    cooperative_limit_in: int,
+    collision_pair_in: wp.array[wp.vec2i],
+    collision_pairid_in: wp.array[wp.vec2i],
+    collision_worldid_in: wp.array[int],
+    nccd_in: wp.array[int],
+    epa_collisionid_in: wp.array[int],
+    gjk_result_in: wp.array(dtype=GJKResult),
+    epa_vert_in: wp.array2d[wp.vec3],
+    epa_vert_index_in: wp.array2d[int],
+    epa_face_in: wp.array2d[int],
+    epa_pr_in: wp.array2d[wp.vec3],
+    epa_norm2_in: wp.array2d[float],
+    epa_horizon_in: wp.array2d[int],
+    phase_result_out: wp.array(dtype=CcdSplitPhaseResult),
+    overflow_out: wp.array[int],
+  ):
+    tid = wp.tid()
+    count = wp.min(nccd_in[geomgeomid], naccdmax_in)
+    if count > cooperative_limit_in:
+      count = 0
+    lane = tid % _MESH_EPA_SUBWARP_WIDTH
+    workerid = tid // _MESH_EPA_SUBWARP_WIDTH
+    for ccdid in range(workerid, count, epa_worker_count_in):
+      collisionid = epa_collisionid_in[ccdid]
+      geoms = collision_pair_in[collisionid]
+      worldid = collision_worldid_in[collisionid]
+      pairid = collision_pairid_in[collisionid]
+      margin, _gap = contact_margin_gap(geom_margin, geom_gap, pair_margin, pair_gap, geoms, pairid[0], worldid)
+      geom1, geom2 = geom_collision_pair_from_types(
+        geom_dataid,
+        geom_size,
+        mesh_vertadr,
+        mesh_vertnum,
+        mesh_graphadr,
+        mesh_vert,
+        mesh_graph,
+        mesh_polynum,
+        mesh_polyadr,
+        mesh_polynormal,
+        mesh_polyvertadr,
+        mesh_polyvertnum,
+        mesh_polyvert,
+        mesh_polymapadr,
+        mesh_polymapnum,
+        mesh_polymap,
+        geom_xpos_in,
+        geom_xmat_in,
+        GeomType.MESH,
+        GeomType.MESH,
+        geoms,
+        worldid,
+      )
+      geom1.margin = margin
+      geom2.margin = margin
+      gjk_result = gjk_result_in[ccdid]
+      geom1.index = gjk_result.index1
+      geom2.index = gjk_result.index2
+      tolerance = opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]
+      dist, ncollision, w1, w2, multiccd_idx = epa_phase_mesh_warp(
+        tolerance,
+        epa_iterations,
+        gjk_result,
+        geom1,
+        geom2,
+        GeomType.MESH,
+        GeomType.MESH,
+        epa_vert_in[ccdid],
+        epa_vert_index_in[ccdid],
+        epa_face_in[ccdid],
+        epa_pr_in[ccdid],
+        epa_norm2_in[ccdid],
+        epa_horizon_in[ccdid],
+        wp.static(warn_overflow),
+        worldid,
+        lane,
+        overflow_out,
+      )
+      if lane == 0:
+        phase_result = phase_result_out[collisionid]
+        phase_result.status = 4
+        phase_result.multiccd_idx = multiccd_idx
+        phase_result.ncollision = ncollision
+        phase_result.dist = dist
+        phase_result.witness1 = w1
+        phase_result.witness2 = w2
+        phase_result_out[collisionid] = phase_result
+
+  return ccd_mesh_epa_warp_consumer
+
+
 def _ccd_grid_size(
   kernel,
   naconmax: int,
@@ -1979,6 +2146,11 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
   multiccd_face2 = wp.empty(shape=(d.naccdmax, nmaxpolygon), dtype=wp.vec3)
 
   use_split_ccd = _ccd_phase_split_enabled()
+  use_mesh_epa_warp = _mesh_epa_warp_cooperative_enabled()
+  if use_mesh_epa_warp and not use_split_ccd:
+    raise ValueError(f"{MESH_EPA_WARP_COOPERATIVE_ENV}=1 requires {CCD_PHASE_SPLIT_ENV}=1")
+  if use_mesh_epa_warp and not d.ncollision.device.is_cuda:
+    raise ValueError(f"{MESH_EPA_WARP_COOPERATIVE_ENV}=1 requires a CUDA device")
   split_epa_collisionid = None
   split_gjk_result = None
   split_phase_result = None
@@ -1997,6 +2169,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
     count, geomgeomid = _pair_count(g1, g2)
     if g1 != GeomType.HFIELD and g2 != GeomType.HFIELD and count:
       if use_split_ccd and ((g1 == GeomType.BOX and g2 == GeomType.MESH) or (g1 == GeomType.MESH and g2 == GeomType.MESH)):
+        use_mesh_epa_warp_role = use_mesh_epa_warp and g1 == GeomType.MESH and g2 == GeomType.MESH
         gjk_k, epa_k, contact_k = ccd_split_kernel_builder(
           g1,
           g2,
@@ -2008,7 +2181,15 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           m.convex_ccd_launch.min_blocks_per_sm,
           bool(m.opt.warn_overflow),
           _CCD_PHASE_SPLIT_PRODUCER_MIN_BLOCKS_PER_SM,
+          use_mesh_epa_warp_role,
         )
+        cooperative_epa_k = None
+        if use_mesh_epa_warp_role:
+          cooperative_epa_k = ccd_mesh_epa_warp_kernel_builder(
+            epa_iterations,
+            geomgeomid,
+            bool(m.opt.warn_overflow),
+          )
         ccd_grid = _ccd_grid_size(
           contact_k,
           d.naconmax,
@@ -2055,51 +2236,78 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           ],
           outputs=[split_epa_collisionid, split_gjk_result, split_phase_result, d.overflow],
         )
-        wp.launch(
-          epa_k,
-          dim=ccd_grid,
-          block_dim=m.block_dim.convex_ccd,
-          inputs=[
-            m.opt.ccd_tolerance,
-            m.geom_dataid,
-            m.geom_size,
-            m.geom_margin,
-            m.geom_gap,
-            m.mesh_vertadr,
-            m.mesh_vertnum,
-            m.mesh_graphadr,
-            m.mesh_vert,
-            m.mesh_graph,
-            m.mesh_polynum,
-            m.mesh_polyadr,
-            m.mesh_polynormal,
-            m.mesh_polyvertadr,
-            m.mesh_polyvertnum,
-            m.mesh_polyvert,
-            m.mesh_polymapadr,
-            m.mesh_polymapnum,
-            m.mesh_polymap,
-            m.pair_margin,
-            m.pair_gap,
-            d.geom_xpos,
-            d.geom_xmat,
-            d.naccdmax,
-            ccd_grid,
-            ctx.collision_pair,
-            ctx.collision_pairid,
-            ctx.collision_worldid,
-            nccd,
-            split_epa_collisionid,
-            split_gjk_result,
-            epa_vert,
-            epa_vert_index,
-            epa_face,
-            epa_pr,
-            epa_norm2,
-            epa_horizon,
-          ],
-          outputs=[split_phase_result, d.overflow],
-        )
+        epa_launch_dim = ccd_grid
+        epa_worker_count = ccd_grid
+        epa_cooperative_limit = 0
+        if use_mesh_epa_warp_role:
+          epa_launch_dim, epa_worker_count = _mesh_epa_subwarp_launch_shape(ccd_grid)
+          epa_cooperative_limit = _mesh_epa_cooperative_limit(epa_worker_count)
+        epa_inputs_before_stride = [
+          m.opt.ccd_tolerance,
+          m.geom_dataid,
+          m.geom_size,
+          m.geom_margin,
+          m.geom_gap,
+          m.mesh_vertadr,
+          m.mesh_vertnum,
+          m.mesh_graphadr,
+          m.mesh_vert,
+          m.mesh_graph,
+          m.mesh_polynum,
+          m.mesh_polyadr,
+          m.mesh_polynormal,
+          m.mesh_polyvertadr,
+          m.mesh_polyvertnum,
+          m.mesh_polyvert,
+          m.mesh_polymapadr,
+          m.mesh_polymapnum,
+          m.mesh_polymap,
+          m.pair_margin,
+          m.pair_gap,
+          d.geom_xpos,
+          d.geom_xmat,
+          d.naccdmax,
+        ]
+        epa_inputs_after_stride = [
+          ctx.collision_pair,
+          ctx.collision_pairid,
+          ctx.collision_worldid,
+          nccd,
+          split_epa_collisionid,
+          split_gjk_result,
+          epa_vert,
+          epa_vert_index,
+          epa_face,
+          epa_pr,
+          epa_norm2,
+          epa_horizon,
+        ]
+        if use_mesh_epa_warp_role:
+          # Both launches inspect the same queue length. Exactly one performs
+          # work: subwarps handle a one-wave queue, while the original scalar
+          # consumer preserves pair-level concurrency for denser queues.
+          wp.launch(
+            cooperative_epa_k,
+            dim=epa_launch_dim,
+            block_dim=_MESH_EPA_WARP_BLOCK_DIM,
+            inputs=epa_inputs_before_stride + [epa_worker_count, epa_cooperative_limit] + epa_inputs_after_stride,
+            outputs=[split_phase_result, d.overflow],
+          )
+          wp.launch(
+            epa_k,
+            dim=epa_launch_dim,
+            block_dim=_MESH_EPA_WARP_BLOCK_DIM,
+            inputs=epa_inputs_before_stride + [epa_launch_dim, epa_cooperative_limit] + epa_inputs_after_stride,
+            outputs=[split_phase_result, d.overflow],
+          )
+        else:
+          wp.launch(
+            epa_k,
+            dim=epa_launch_dim,
+            block_dim=m.block_dim.convex_ccd,
+            inputs=epa_inputs_before_stride + [epa_worker_count, epa_cooperative_limit] + epa_inputs_after_stride,
+            outputs=[split_phase_result, d.overflow],
+          )
         wp.launch(
           contact_k,
           dim=ccd_grid,

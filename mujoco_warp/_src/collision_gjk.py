@@ -104,6 +104,85 @@ class SupportPoint:
   vertex_index: int
 
 
+@wp.struct
+class EpaFaceChoice:
+  """Closest valid EPA face selected by a cooperative tile reduction."""
+
+  norm2: float
+  faceid: int
+
+
+@wp.struct
+class EpaWarpState:
+  """Lane-zero EPA state broadcast at mutation boundaries."""
+
+  upper: float
+  upper2: float
+  lower2: float
+  idx: int
+  pidx: int
+  nvalid: int
+  nvert: int
+  nface: int
+  nhorizon: int
+  stop: int
+
+
+@wp.func_native(
+  """
+  unsigned int group_mask = 0xFu << (threadIdx.x & 28);
+  return __shfl_down_sync(__activemask() & group_mask, value, delta, 4);
+  """
+)
+def _epa_subwarp_shfl_down_float(value: float, delta: int) -> float: ...
+
+
+@wp.func_native(
+  """
+  unsigned int group_mask = 0xFu << (threadIdx.x & 28);
+  return __shfl_down_sync(__activemask() & group_mask, value, delta, 4);
+  """
+)
+def _epa_subwarp_shfl_down_int(value: int, delta: int) -> int: ...
+
+
+@wp.func_native(
+  """
+  unsigned int group_mask = 0xFu << (threadIdx.x & 28);
+  return __shfl_sync(__activemask() & group_mask, value, 0, 4);
+  """
+)
+def _epa_subwarp_broadcast_float(value: float) -> float: ...
+
+
+@wp.func_native(
+  """
+  unsigned int group_mask = 0xFu << (threadIdx.x & 28);
+  return __shfl_sync(__activemask() & group_mask, value, 0, 4);
+  """
+)
+def _epa_subwarp_broadcast_int(value: int) -> int: ...
+
+
+@wp.func_native(
+  """
+  unsigned int group_base = threadIdx.x & 28;
+  unsigned int group_mask = 0xFu << group_base;
+  return (__ballot_sync(__activemask() & group_mask, predicate) >> group_base) & 0xFu;
+  """
+)
+def _epa_subwarp_ballot(predicate: bool) -> wp.uint32: ...
+
+
+@wp.func_native(
+  """
+  unsigned int group_mask = 0xFu << (threadIdx.x & 28);
+  __syncwarp(__activemask() & group_mask);
+  """
+)
+def _epa_subwarp_sync(): ...
+
+
 @wp.func
 def _discrete_geoms(g1: int, g2: int) -> bool:
   return (g1 == GeomType.MESH or g1 == GeomType.BOX or g1 == GeomType.HFIELD) and (
@@ -1305,6 +1384,65 @@ def _is_invalid_face(face: int) -> bool:
 
 
 @wp.func
+def _epa_face_choice_min(a: EpaFaceChoice, b: EpaFaceChoice) -> EpaFaceChoice:
+  """Return the lower-distance face, preserving the scalar lowest-index tie rule."""
+  choose_b = (b.norm2 < a.norm2) or (b.norm2 == a.norm2 and b.faceid < a.faceid)
+  return wp.where(choose_b, b, a)
+
+
+@wp.func
+def _epa_closest_face_warp(pt: Polytope, nface: int, lane: int) -> EpaFaceChoice:
+  """Find the closest valid face with one four-lane subgroup per EPA pair."""
+  candidate = EpaFaceChoice()
+  candidate.norm2 = FLOAT_MAX
+  candidate.faceid = 2147483647
+  for faceid in range(lane, nface, 4):
+    norm2 = pt.face_norm2[faceid]
+    if not _is_invalid_face(pt.face[faceid]) and norm2 < candidate.norm2:
+      candidate.norm2 = norm2
+      candidate.faceid = faceid
+
+  for step in range(2):
+    offset = 2 >> step
+    other_norm2 = _epa_subwarp_shfl_down_float(candidate.norm2, offset)
+    other_faceid = _epa_subwarp_shfl_down_int(candidate.faceid, offset)
+    if lane + offset < 4:
+      other = EpaFaceChoice()
+      other.norm2 = other_norm2
+      other.faceid = other_faceid
+      candidate = _epa_face_choice_min(candidate, other)
+
+  candidate.norm2 = _epa_subwarp_broadcast_float(candidate.norm2)
+  candidate.faceid = _epa_subwarp_broadcast_int(candidate.faceid)
+  return candidate
+
+
+@wp.func
+def _epa_broadcast_state(state: EpaWarpState) -> EpaWarpState:
+  """Broadcast lane-zero state and order its global EPA scratch mutations."""
+  _epa_subwarp_sync()
+  state.upper = _epa_subwarp_broadcast_float(state.upper)
+  state.upper2 = _epa_subwarp_broadcast_float(state.upper2)
+  state.lower2 = _epa_subwarp_broadcast_float(state.lower2)
+  state.idx = _epa_subwarp_broadcast_int(state.idx)
+  state.pidx = _epa_subwarp_broadcast_int(state.pidx)
+  state.nvalid = _epa_subwarp_broadcast_int(state.nvalid)
+  state.nvert = _epa_subwarp_broadcast_int(state.nvert)
+  state.nface = _epa_subwarp_broadcast_int(state.nface)
+  state.nhorizon = _epa_subwarp_broadcast_int(state.nhorizon)
+  state.stop = _epa_subwarp_broadcast_int(state.stop)
+  return state
+
+
+@wp.func
+def _epa_apply_warp_state(pt: Polytope, state: EpaWarpState) -> Polytope:
+  pt.nvert = state.nvert
+  pt.nface = state.nface
+  pt.nhorizon = state.nhorizon
+  return pt
+
+
+@wp.func
 def _epa(
   # In:
   tolerance: float,
@@ -1439,6 +1577,179 @@ def _epa(
   if idx > -1:
     x1, x2, dist = _epa_witness(pt, geom1, geom2, geomtype1, geomtype2, idx)
     return dist, x1, x2, idx
+  return 0.0, wp.vec3(), wp.vec3(), -1
+
+
+@wp.func
+def _epa_mesh_warp(
+  # In:
+  tolerance: float,
+  epa_iterations: int,
+  pt: Polytope,
+  geom1: Geom,
+  geom2: Geom,
+  geomtype1: int,
+  geomtype2: int,
+  is_discrete: bool,
+  warn_overflow: bool,
+  worldid: int,
+  lane: int,
+  # Data out:
+  overflow_out: wp.array[int],
+) -> Tuple[float, wp.vec3, wp.vec3, int]:
+  """Run EPA with cooperative face scans and lane-zero topology mutation."""
+  state = EpaWarpState()
+  if lane == 0:
+    state.upper = FLOAT_MAX
+    state.upper2 = FLOAT_MAX
+    state.lower2 = FLOAT_MAX
+    state.idx = -1
+    state.pidx = -1
+    state.nvalid = pt.nface
+    state.nvert = pt.nvert
+    state.nface = pt.nface
+    state.nhorizon = pt.nhorizon
+    state.stop = 0
+  state = _epa_broadcast_state(state)
+  pt = _epa_apply_warp_state(pt, state)
+
+  # The face vertices use 10-bit indices, so retain the scalar 1000-iteration cap.
+  epa_iterations = wp.min(epa_iterations, 1000)
+  for _ in range(epa_iterations):
+    closest = _epa_closest_face_warp(pt, state.nface, lane)
+    if lane == 0:
+      state.pidx = state.idx
+      state.idx = closest.faceid
+      state.lower2 = closest.norm2
+      if state.lower2 > state.upper2 or state.idx == 2147483647:
+        state.idx = state.pidx
+        state.stop = 1
+      elif state.lower2 <= 0.0:
+        state.stop = 1
+      else:
+        lower = wp.sqrt(state.lower2)
+        wi = state.nvert
+        face_pr = pt.face_pr[state.idx]
+        i1, i2 = _epa_support(pt, wi, geom1, geom2, geomtype1, geomtype2, face_pr / lower)
+        w = pt.vert[2 * wi] - pt.vert[2 * wi + 1]
+        geom1.index = i1
+        geom2.index = i2
+        state.nvert += 1
+
+        upper_k = wp.dot(face_pr, w) / lower
+        if upper_k < state.upper:
+          state.upper = upper_k
+          state.upper2 = state.upper * state.upper
+        if state.upper - lower < wp.where(is_discrete, MIN_EPATOL, tolerance):
+          state.stop = 1
+    state = _epa_broadcast_state(state)
+    pt = _epa_apply_warp_state(pt, state)
+    if state.stop:
+      break
+
+    if is_discrete:
+      wi = state.nvert - 1
+      repeated = int(0)
+      for vertexid in range(lane, wi, 4):
+        if (
+          pt.vert_index[2 * vertexid] == pt.vert_index[2 * wi] and pt.vert_index[2 * vertexid + 1] == pt.vert_index[2 * wi + 1]
+        ):
+          repeated = 1
+      repeated_mask = _epa_subwarp_ballot(repeated != 0)
+      if lane == 0 and repeated_mask != wp.uint32(0):
+        state.stop = 1
+      state = _epa_broadcast_state(state)
+      if state.stop:
+        break
+
+    if lane == 0:
+      state.nvalid -= 1
+      pt.face[state.idx] = _delete_face(pt.face[state.idx])
+      face = _get_face_verts(pt.face[state.idx])
+      pt.nhorizon = _add_edge(pt, face[0], face[1])
+      pt.nhorizon = _add_edge(pt, face[1], face[2])
+      pt.nhorizon = _add_edge(pt, face[2], face[0])
+      state.nhorizon = pt.nhorizon
+      if state.nhorizon == -1:
+        if warn_overflow:
+          wp.printf("Warning: EPA horizon = %d isn't large enough.\n", pt.horizon.shape[0])
+        wp.atomic_or(overflow_out, worldid, OverflowType.EPA_HORIZON)
+        state.idx = -1
+        state.stop = 1
+    state = _epa_broadcast_state(state)
+    pt = _epa_apply_warp_state(pt, state)
+    if state.stop:
+      break
+
+    # Compute visibility in parallel, then let lane zero consume faces in the
+    # original ascending order so horizon mutation and overflow behavior match.
+    for base in range(0, state.nface, 4):
+      faceid = base + lane
+      visible_bit = wp.uint32(0)
+      if faceid < state.nface and not _is_face_deleted(pt.face[faceid]):
+        if (
+          wp.dot(pt.face_pr[faceid], pt.vert[2 * (state.nvert - 1)] - pt.vert[2 * (state.nvert - 1) + 1])
+          - pt.face_norm2[faceid]
+          > 1e-10
+        ):
+          visible_bit = wp.uint32(1) << wp.uint32(lane)
+      visible_mask = _epa_subwarp_ballot(visible_bit != wp.uint32(0))
+
+      if lane == 0:
+        for offset in range(4):
+          current_faceid = base + offset
+          if current_faceid < state.nface and bool(visible_mask & (wp.uint32(1) << wp.uint32(offset))):
+            state.nvalid = wp.where(_is_invalid_face(pt.face[current_faceid]), state.nvalid, state.nvalid - 1)
+            pt.face[current_faceid] = _delete_face(pt.face[current_faceid])
+            face = _get_face_verts(pt.face[current_faceid])
+            pt.nhorizon = _add_edge(pt, face[0], face[1])
+            pt.nhorizon = _add_edge(pt, face[1], face[2])
+            pt.nhorizon = _add_edge(pt, face[2], face[0])
+            state.nhorizon = pt.nhorizon
+            if state.nhorizon == -1:
+              if warn_overflow:
+                wp.printf("Warning: EPA horizon = %d isn't large enough.\n", pt.horizon.shape[0])
+              wp.atomic_or(overflow_out, worldid, OverflowType.EPA_HORIZON)
+              state.idx = -1
+              state.stop = 1
+              break
+      state = _epa_broadcast_state(state)
+      pt = _epa_apply_warp_state(pt, state)
+      if state.stop:
+        break
+    if state.stop:
+      break
+
+    if lane == 0:
+      wi = state.nvert - 1
+      for edgeid in range(state.nhorizon):
+        edge = _get_edge(pt.horizon[edgeid])
+        pt.nface = state.nface
+        dist2 = _attach_face(pt, state.nface, wi, edge[0], edge[1])
+        if dist2 == 0.0:
+          state.idx = -1
+          break
+
+        state.nface += 1
+        pt.nface = state.nface
+        if dist2 >= state.lower2 and dist2 <= state.upper2:
+          state.nvalid += 1
+        else:
+          pt.face[state.nface - 1] = _invalidate_face(pt.face[state.nface - 1])
+
+      if state.nvalid == 0 or state.idx == -1:
+        state.stop = 1
+      else:
+        state.nhorizon = 0
+        pt.nhorizon = 0
+    state = _epa_broadcast_state(state)
+    pt = _epa_apply_warp_state(pt, state)
+    if state.stop:
+      break
+
+  if lane == 0 and state.idx > -1:
+    x1, x2, dist = _epa_witness(pt, geom1, geom2, geomtype1, geomtype2, state.idx)
+    return dist, x1, x2, state.idx
   return 0.0, wp.vec3(), wp.vec3(), -1
 
 
@@ -2504,6 +2815,135 @@ def epa_phase(
     idx = -1
 
   # multicontact only supported for boxes and meshes
+  if (geomtype1 != GeomType.BOX and geomtype1 != GeomType.MESH) or (geomtype2 != GeomType.BOX and geomtype2 != GeomType.MESH):
+    idx = -1
+
+  return dist, 1, x1, x2, idx
+
+
+@wp.func
+def epa_phase_mesh_warp(
+  # In:
+  tolerance: float,
+  epa_iterations: int,
+  result: GJKResult,
+  geom1: Geom,
+  geom2: Geom,
+  geomtype1: int,
+  geomtype2: int,
+  vert: wp.array[wp.vec3],
+  vert_index: wp.array[int],
+  face: wp.array[int],
+  face_pr: wp.array[wp.vec3],
+  face_norm2: wp.array[float],
+  horizon: wp.array[int],
+  warn_overflow: bool,
+  worldid: int,
+  lane: int,
+  # Data out:
+  overflow_out: wp.array[int],
+) -> Tuple[float, int, wp.vec3, wp.vec3, int]:
+  """Run mesh EPA with cooperative scans and lane-zero mutation."""
+  pt = Polytope()
+  pt.nface = 0
+  pt.nvert = 0
+  pt.nhorizon = 0
+  pt.vert = vert
+  pt.vert_index = vert_index
+  pt.face = face
+  pt.face_pr = face_pr
+  pt.face_norm2 = face_norm2
+  pt.horizon = horizon
+
+  if lane == 0:
+    if result.dim == 2:
+      pt, new_result = _polytope2(
+        pt,
+        result.simplex,
+        result.simplex1,
+        result.simplex2,
+        result.simplex_index1,
+        result.simplex_index2,
+        geom1,
+        geom2,
+        geomtype1,
+        geomtype2,
+      )
+      if pt.status == -1:
+        result.simplex = new_result.simplex
+        result.simplex1 = new_result.simplex1
+        result.simplex2 = new_result.simplex2
+        result.simplex_index1 = new_result.simplex_index1
+        result.simplex_index2 = new_result.simplex_index2
+        result.dim = 3
+    elif result.dim == 4:
+      pt, new_result = _polytope4(
+        pt,
+        result.simplex,
+        result.simplex1,
+        result.simplex2,
+        result.simplex_index1,
+        result.simplex_index2,
+      )
+      if pt.status == -1:
+        result.simplex = new_result.simplex
+        result.simplex1 = new_result.simplex1
+        result.simplex2 = new_result.simplex2
+        result.simplex_index1 = new_result.simplex_index1
+        result.simplex_index2 = new_result.simplex_index2
+        result.dim = 3
+
+    if result.dim == 3:
+      pt = _polytope3(
+        pt,
+        result.dist,
+        result.simplex,
+        result.simplex1,
+        result.simplex2,
+        result.simplex_index1,
+        result.simplex_index2,
+        geom1,
+        geom2,
+        geomtype1,
+        geomtype2,
+      )
+
+  initial = EpaWarpState()
+  if lane == 0:
+    initial.nvert = pt.nvert
+    initial.nface = pt.nface
+    initial.nhorizon = pt.nhorizon
+    initial.stop = pt.status
+  initial = _epa_broadcast_state(initial)
+  pt = _epa_apply_warp_state(pt, initial)
+
+  if initial.stop:
+    if lane == 0:
+      return result.dist, 1, result.x1, result.x2, -1
+    return 0.0, 0, wp.vec3(), wp.vec3(), -1
+
+  is_discrete = _discrete_geoms(geomtype1, geomtype2) and (geom1.margin == 0.0 and geom2.margin == 0.0)
+  dist, x1, x2, idx = _epa_mesh_warp(
+    tolerance,
+    epa_iterations,
+    pt,
+    geom1,
+    geom2,
+    geomtype1,
+    geomtype2,
+    is_discrete,
+    warn_overflow,
+    worldid,
+    lane,
+    overflow_out,
+  )
+  if lane != 0:
+    return 0.0, 0, wp.vec3(), wp.vec3(), -1
+  if idx == -1:
+    return FLOAT_MAX, 0, wp.vec3(), wp.vec3(), -1
+
+  if geom1.margin != 0.0 or geom2.margin != 0.0:
+    idx = -1
   if (geomtype1 != GeomType.BOX and geomtype1 != GeomType.MESH) or (geomtype2 != GeomType.BOX and geomtype2 != GeomType.MESH):
     idx = -1
 
