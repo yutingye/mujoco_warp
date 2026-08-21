@@ -1393,6 +1393,11 @@ class Model:
     block_dim: block dim options
     convex_ccd_launch: convex CCD kernel launch configuration
     body_tree: list of body ids by tree level
+    nbodytreelevel: number of levels in the body tree
+    body_tree_leveladr: offsets into flattened body tree levels
+    body_tree_bodyid: flattened body ids grouped by tree level
+    body_childadr: offsets into descending child body ids
+    body_childid: direct child body ids in descending order
     body_branches: flattened body ids for all branches
     body_branch_start: start index in body_branches for each branch   (nbranch + 1,)
     mocap_bodyid: id of body for mocap                       (nmocap,)
@@ -1877,6 +1882,11 @@ class Model:
   block_dim: BlockDim
   convex_ccd_launch: ConvexCcdLaunchConfig
   body_tree: tuple[wp.array[int], ...]
+  nbodytreelevel: int
+  body_tree_leveladr: wp.array[int]
+  body_tree_bodyid: wp.array[int]
+  body_childadr: wp.array[int]
+  body_childid: wp.array[int]
   body_branches: wp.array[int]
   body_branch_start: wp.array[int]
   mocap_bodyid: array("nmocap", int)

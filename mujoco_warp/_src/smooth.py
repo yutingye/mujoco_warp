@@ -43,6 +43,11 @@ from mujoco_warp._src.warp_util import event_scope
 wp.set_module_options({"enable_backward": False})
 
 
+@wp.func_native(snippet="WP_TILE_SYNC();")
+def _tree_level_sync():
+  pass
+
+
 @wp.kernel
 def _kinematics_branch(
   # Model:
@@ -697,7 +702,7 @@ def _subtree_com_init(
 
 
 @wp.kernel
-def _subtree_com_acc(
+def _subtree_com_acc_serial(
   # Model:
   nbody: int,
   body_parentid: wp.array[int],
@@ -710,6 +715,37 @@ def _subtree_com_acc(
   for bodyid in range(nbody - 1, 0, -1):
     pid = body_parentid[bodyid]
     subtree_com_out[worldid, pid] = subtree_com_in[worldid, pid] + subtree_com_in[worldid, bodyid]
+
+
+@wp.kernel(module="unique", enable_backward=False, grid_stride=False, launch_bounds=(64, 16))
+def _subtree_com_acc(
+  # Model:
+  nbodytreelevel: int,
+  body_tree_leveladr: wp.array[int],
+  body_tree_bodyid: wp.array[int],
+  body_childadr: wp.array[int],
+  body_childid: wp.array[int],
+  # Data in:
+  subtree_com_in: wp.array2d[wp.vec3],
+  # Data out:
+  subtree_com_out: wp.array2d[wp.vec3],
+):
+  tid = wp.tid()
+  lane = tid % 64
+  worldid = tid // 64
+  for level in range(nbodytreelevel - 1, -1, -1):
+    level_begin = body_tree_leveladr[level]
+    level_end = body_tree_leveladr[level + 1]
+    for level_index in range(level_begin + lane, level_end, 64):
+      bodyid = body_tree_bodyid[level_index]
+      child_begin = body_childadr[bodyid]
+      child_end = body_childadr[bodyid + 1]
+      if child_begin < child_end:
+        value = subtree_com_in[worldid, bodyid]
+        for child_index in range(child_begin, child_end):
+          value = value + subtree_com_in[worldid, body_childid[child_index]]
+        subtree_com_out[worldid, bodyid] = value
+    _tree_level_sync()
 
 
 @wp.kernel
@@ -832,7 +868,23 @@ def com_pos(m: Model, d: Data):
 
   wp.launch(_subtree_com_init, dim=(d.nworld, m.nbody), inputs=[m.body_mass, d.xipos], outputs=[d.subtree_com])
 
-  wp.launch(_subtree_com_acc, dim=d.nworld, inputs=[m.nbody, m.body_parentid, d.subtree_com], outputs=[d.subtree_com])
+  if d.subtree_com.device.is_cpu:
+    wp.launch(_subtree_com_acc_serial, dim=d.nworld, inputs=[m.nbody, m.body_parentid, d.subtree_com], outputs=[d.subtree_com])
+  else:
+    wp.launch(
+      _subtree_com_acc,
+      dim=d.nworld * 64,
+      block_dim=64,
+      inputs=[
+        m.nbodytreelevel,
+        m.body_tree_leveladr,
+        m.body_tree_bodyid,
+        m.body_childadr,
+        m.body_childid,
+        d.subtree_com,
+      ],
+      outputs=[d.subtree_com],
+    )
 
   wp.launch(_subtree_div, dim=(d.nworld, m.nbody), inputs=[m.body_subtreemass, d.subtree_com], outputs=[d.subtree_com])
   wp.launch(
@@ -1021,7 +1073,7 @@ def camlight(m: Model, d: Data):
 
 
 @wp.kernel
-def _crb_accumulate(
+def _crb_accumulate_serial(
   # Model:
   nbody: int,
   body_parentid: wp.array[int],
@@ -1035,6 +1087,37 @@ def _crb_accumulate(
     pid = body_parentid[bodyid]
     if pid > 0:
       crb_out[worldid, pid] = crb_in[worldid, pid] + crb_in[worldid, bodyid]
+
+
+@wp.kernel(module="unique", enable_backward=False, grid_stride=False, launch_bounds=(64, 16))
+def _crb_accumulate(
+  # Model:
+  nbodytreelevel: int,
+  body_tree_leveladr: wp.array[int],
+  body_tree_bodyid: wp.array[int],
+  body_childadr: wp.array[int],
+  body_childid: wp.array[int],
+  # Data in:
+  crb_in: wp.array2d[vec10],
+  # Data out:
+  crb_out: wp.array2d[vec10],
+):
+  tid = wp.tid()
+  lane = tid % 64
+  worldid = tid // 64
+  for level in range(nbodytreelevel - 1, 0, -1):
+    level_begin = body_tree_leveladr[level]
+    level_end = body_tree_leveladr[level + 1]
+    for level_index in range(level_begin + lane, level_end, 64):
+      bodyid = body_tree_bodyid[level_index]
+      child_begin = body_childadr[bodyid]
+      child_end = body_childadr[bodyid + 1]
+      if child_begin < child_end:
+        value = crb_in[worldid, bodyid]
+        for child_index in range(child_begin, child_end):
+          value = value + crb_in[worldid, body_childid[child_index]]
+        crb_out[worldid, bodyid] = value
+    _tree_level_sync()
 
 
 @wp.kernel
@@ -1077,7 +1160,23 @@ def crb(m: Model, d: Data):
   """
   wp.copy(d.crb, d.cinert)
 
-  wp.launch(_crb_accumulate, dim=d.nworld, inputs=[m.nbody, m.body_parentid, d.crb], outputs=[d.crb])
+  if m.nflex or d.crb.device.is_cpu:
+    wp.launch(_crb_accumulate_serial, dim=d.nworld, inputs=[m.nbody, m.body_parentid, d.crb], outputs=[d.crb])
+  else:
+    wp.launch(
+      _crb_accumulate,
+      dim=d.nworld * 64,
+      block_dim=64,
+      inputs=[
+        m.nbodytreelevel,
+        m.body_tree_leveladr,
+        m.body_tree_bodyid,
+        m.body_childadr,
+        m.body_childid,
+        d.crb,
+      ],
+      outputs=[d.crb],
+    )
 
   d.M.zero_()
   wp.launch(
@@ -1447,7 +1546,7 @@ def _rne_cfrc(m: Model, d: Data, flg_cfrc_ext: bool = False):
 
 
 @wp.kernel
-def _cfrc_backward(
+def _cfrc_backward_serial(
   # Model:
   nbody: int,
   body_parentid: wp.array[int],
@@ -1462,8 +1561,55 @@ def _cfrc_backward(
     cfrc_int_out[worldid, pid] = cfrc_int_in[worldid, pid] + cfrc_int_in[worldid, bodyid]
 
 
+@wp.kernel(module="unique", enable_backward=False, grid_stride=False, launch_bounds=(64, 16))
+def _cfrc_backward(
+  # Model:
+  nbodytreelevel: int,
+  body_tree_leveladr: wp.array[int],
+  body_tree_bodyid: wp.array[int],
+  body_childadr: wp.array[int],
+  body_childid: wp.array[int],
+  # Data in:
+  cfrc_int_in: wp.array2d[wp.spatial_vector],
+  # Data out:
+  cfrc_int_out: wp.array2d[wp.spatial_vector],
+):
+  tid = wp.tid()
+  lane = tid % 64
+  worldid = tid // 64
+  for level in range(nbodytreelevel - 1, -1, -1):
+    level_begin = body_tree_leveladr[level]
+    level_end = body_tree_leveladr[level + 1]
+    for level_index in range(level_begin + lane, level_end, 64):
+      bodyid = body_tree_bodyid[level_index]
+      child_begin = body_childadr[bodyid]
+      child_end = body_childadr[bodyid + 1]
+      if child_begin < child_end:
+        value = cfrc_int_in[worldid, bodyid]
+        for child_index in range(child_begin, child_end):
+          value = value + cfrc_int_in[worldid, body_childid[child_index]]
+        cfrc_int_out[worldid, bodyid] = value
+    _tree_level_sync()
+
+
 def _rne_cfrc_backward(m: Model, d: Data):
-  wp.launch(_cfrc_backward, dim=d.nworld, inputs=[m.nbody, m.body_parentid, d.cfrc_int], outputs=[d.cfrc_int])
+  if m.nflex or d.cfrc_int.device.is_cpu:
+    wp.launch(_cfrc_backward_serial, dim=d.nworld, inputs=[m.nbody, m.body_parentid, d.cfrc_int], outputs=[d.cfrc_int])
+  else:
+    wp.launch(
+      _cfrc_backward,
+      dim=d.nworld * 64,
+      block_dim=64,
+      inputs=[
+        m.nbodytreelevel,
+        m.body_tree_leveladr,
+        m.body_tree_bodyid,
+        m.body_childadr,
+        m.body_childid,
+        d.cfrc_int,
+      ],
+      outputs=[d.cfrc_int],
+    )
 
 
 @wp.kernel

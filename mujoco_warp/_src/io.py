@@ -529,7 +529,21 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   for i in range(mjm.nbody):
     body_depth[i] = body_depth[mjm.body_parentid[i]] + 1
     bodies.setdefault(body_depth[i], []).append(i)
-  m.body_tree = tuple(wp.array(bodies[i], dtype=int) for i in sorted(bodies))
+  body_levels = [bodies[i] for i in sorted(bodies)]
+  m.body_tree = tuple(wp.array(level, dtype=int) for level in body_levels)
+  m.nbodytreelevel = len(body_levels)
+  m.body_tree_bodyid = np.asarray([bodyid for level in body_levels for bodyid in level], dtype=np.int32)
+  m.body_tree_leveladr = np.zeros(m.nbodytreelevel + 1, dtype=np.int32)
+  m.body_tree_leveladr[1:] = np.cumsum([len(level) for level in body_levels])
+
+  children = [[] for _ in range(mjm.nbody)]
+  for bodyid in range(1, mjm.nbody):
+    children[int(mjm.body_parentid[bodyid])].append(bodyid)
+  for body_children in children:
+    body_children.reverse()
+  m.body_childid = np.asarray([child for body_children in children for child in body_children], dtype=np.int32)
+  m.body_childadr = np.zeros(mjm.nbody + 1, dtype=np.int32)
+  m.body_childadr[1:] = np.cumsum([len(body_children) for body_children in children])
 
   # branch-based traversal data
   children_count = np.bincount(mjm.body_parentid[1:], minlength=mjm.nbody)

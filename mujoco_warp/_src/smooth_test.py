@@ -15,6 +15,8 @@
 
 """Tests for smooth dynamics functions."""
 
+import dataclasses
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -83,7 +85,170 @@ def _reverse_cfrc(body_parentid, cfrc_int):
   return result
 
 
+def _level_csr_accumulate(m, values, include_world):
+  """Emulates the level/child CSR traversal with explicit float32 ordering."""
+  leveladr = m.body_tree_leveladr.numpy()
+  bodyid = m.body_tree_bodyid.numpy()
+  childadr = m.body_childadr.numpy()
+  childid = m.body_childid.numpy()
+  result = np.array(values, dtype=np.float32, copy=True)
+  first_level = 0 if include_world else 1
+  for worldid in range(result.shape[0]):
+    for level in range(m.nbodytreelevel - 1, first_level - 1, -1):
+      for level_index in range(leveladr[level], leveladr[level + 1]):
+        body = bodyid[level_index]
+        value = result[worldid, body].copy()
+        for child_index in range(childadr[body], childadr[body + 1]):
+          value = np.float32(value + result[worldid, childid[child_index]])
+        result[worldid, body] = value
+  return result
+
+
 class SmoothTest(parameterized.TestCase):
+  def test_tree_level_metadata_preserves_model_schema_and_order(self):
+    """Tests flattened levels and descending child CSR on mixed tree shapes."""
+    xml = """
+    <mujoco>
+      <worldbody>
+        <body name="root_a">
+          <freejoint/>
+          <geom type="sphere" size="0.1" mass="1"/>
+          <body name="chain_1">
+            <body name="chain_2"><geom type="sphere" size="0.1" mass="1"/></body>
+          </body>
+          <body name="star_0"><geom type="sphere" size="0.1" mass="1"/></body>
+          <body name="star_1"><geom type="sphere" size="0.1" mass="1"/></body>
+        </body>
+        <body name="root_b">
+          <freejoint/>
+          <geom type="sphere" size="0.1" mass="1"/>
+          <body name="branch_a">
+            <body name="branch_a_leaf"><geom type="sphere" size="0.1" mass="1"/></body>
+          </body>
+          <body name="branch_b"><geom type="sphere" size="0.1" mass="1"/></body>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    mjm = mujoco.MjModel.from_xml_string(xml)
+    parentid_before = mjm.body_parentid.copy()
+    m = mjw.put_model(mjm)
+    np.testing.assert_array_equal(mjm.body_parentid, parentid_before)
+    np.testing.assert_array_equal(m.body_parentid.numpy(), parentid_before)
+
+    depth = np.full(m.nbody, -1, dtype=np.int32)
+    levels = {}
+    for bodyid in range(m.nbody):
+      depth[bodyid] = depth[parentid_before[bodyid]] + 1
+      levels.setdefault(int(depth[bodyid]), []).append(bodyid)
+    expected_levels = [levels[level] for level in sorted(levels)]
+    expected_leveladr = np.zeros(len(expected_levels) + 1, dtype=np.int32)
+    expected_leveladr[1:] = np.cumsum([len(level) for level in expected_levels])
+    np.testing.assert_array_equal(m.body_tree_leveladr.numpy(), expected_leveladr)
+    np.testing.assert_array_equal(m.body_tree_bodyid.numpy(), np.concatenate(expected_levels))
+    self.assertEqual(m.nbodytreelevel, len(expected_levels))
+
+    expected_children = [[] for _ in range(m.nbody)]
+    for bodyid in range(1, m.nbody):
+      expected_children[parentid_before[bodyid]].append(bodyid)
+    for children in expected_children:
+      children.reverse()
+    expected_childadr = np.zeros(m.nbody + 1, dtype=np.int32)
+    expected_childadr[1:] = np.cumsum([len(children) for children in expected_children])
+    np.testing.assert_array_equal(m.body_childadr.numpy(), expected_childadr)
+    np.testing.assert_array_equal(m.body_childid.numpy(), [child for children in expected_children for child in children])
+    for children in expected_children:
+      self.assertEqual(children, sorted(children, reverse=True))
+
+    field_names = [field.name for field in dataclasses.fields(types.Model)]
+    warp_only_start = field_names.index("callback")
+    for name in ("nbodytreelevel", "body_tree_leveladr", "body_tree_bodyid", "body_childadr", "body_childid"):
+      self.assertGreater(field_names.index(name), warp_only_start)
+    body_tree_index = field_names.index("body_tree")
+    self.assertEqual(
+      field_names[body_tree_index : body_tree_index + 6],
+      ["body_tree", "nbodytreelevel", "body_tree_leveladr", "body_tree_bodyid", "body_childadr", "body_childid"],
+    )
+
+    root_a = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "root_a")
+    root_a_children = sorted(expected_children[root_a])
+    self.assertLen(root_a_children, 3)
+    for width, reference, include_world in (
+      (3, _reverse_cfrc, True),
+      (10, _reverse_crb, False),
+      (6, _reverse_cfrc, True),
+    ):
+      values = np.arange(3 * m.nbody * width, dtype=np.float32).reshape(3, m.nbody, width) * np.float32(0.03125)
+      values[:, :, 0] = 0.0
+      values[:, root_a, 0] = np.float32(1.0e8)
+      values[:, root_a_children, 0] = np.array([1.0, -1.0e8, 8.0], dtype=np.float32)
+      expected = reference(parentid_before, values)
+      actual = _level_csr_accumulate(m, values, include_world)
+      np.testing.assert_array_equal(actual, expected)
+
+      ascending = np.float32(values[0, root_a, 0])
+      for child in root_a_children:
+        ascending = np.float32(ascending + values[0, child, 0])
+      self.assertNotEqual(actual[0, root_a, 0], ascending)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "Skipping test that requires GPU.")
+  def test_tree_level_reductions_replay_cuda_graph(self):
+    """Tests bitwise vec3/vec10/vec6 reductions across CUDA graph replays."""
+    xml = """
+    <mujoco>
+      <worldbody>
+        <body><freejoint/><geom type="sphere" size="0.1" mass="1"/>
+          <body><body><geom type="sphere" size="0.1" mass="1"/></body></body>
+          <body><geom type="sphere" size="0.1" mass="1"/></body>
+          <body><geom type="sphere" size="0.1" mass="1"/></body>
+        </body>
+        <body><freejoint/><geom type="sphere" size="0.1" mass="1"/>
+          <body><geom type="sphere" size="0.1" mass="1"/></body>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    _, _, m, d = test_data.fixture(xml=xml, nworld=3)
+    parentid = m.body_parentid.numpy()
+    vec3 = wp.empty((d.nworld, m.nbody), dtype=wp.vec3)
+    vec10_data = wp.empty((d.nworld, m.nbody), dtype=types.vec10)
+    vec6 = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
+
+    def launch_reductions():
+      inputs = [m.nbodytreelevel, m.body_tree_leveladr, m.body_tree_bodyid, m.body_childadr, m.body_childid]
+      wp.launch(smooth._subtree_com_acc, dim=d.nworld * 64, block_dim=64, inputs=inputs + [vec3], outputs=[vec3])
+      wp.launch(smooth._crb_accumulate, dim=d.nworld * 64, block_dim=64, inputs=inputs + [vec10_data], outputs=[vec10_data])
+      wp.launch(smooth._cfrc_backward, dim=d.nworld * 64, block_dim=64, inputs=inputs + [vec6], outputs=[vec6])
+
+    zeros3 = np.arange(d.nworld * m.nbody * 3, dtype=np.float32).reshape(d.nworld, m.nbody, 3)
+    zeros10 = np.arange(d.nworld * m.nbody * 10, dtype=np.float32).reshape(d.nworld, m.nbody, 10)
+    zeros6 = np.arange(d.nworld * m.nbody * 6, dtype=np.float32).reshape(d.nworld, m.nbody, 6)
+    rootid = max(range(1, m.nbody), key=lambda bodyid: np.count_nonzero(parentid == bodyid))
+    childids = np.flatnonzero(parentid == rootid)
+    self.assertLen(childids, 3)
+    for values in (zeros3, zeros10, zeros6):
+      values[:, :, 0] = 0.0
+      values[:, rootid, 0] = np.float32(1.0e8)
+      values[:, childids, 0] = np.array([1.0, -1.0e8, 8.0], dtype=np.float32)
+    vec3.assign(zeros3)
+    vec10_data.assign(zeros10)
+    vec6.assign(zeros6)
+    launch_reductions()
+    with wp.ScopedCapture() as capture:
+      launch_reductions()
+
+    for offset in (0.0, 0.125, -3.5):
+      values3 = np.float32(zeros3 + np.float32(offset))
+      values10 = np.float32(zeros10 + np.float32(offset))
+      values6 = np.float32(zeros6 + np.float32(offset))
+      vec3.assign(values3)
+      vec10_data.assign(values10)
+      vec6.assign(values6)
+      wp.capture_launch(capture.graph)
+      np.testing.assert_array_equal(vec3.numpy(), _reverse_cfrc(parentid, values3))
+      np.testing.assert_array_equal(vec10_data.numpy(), _reverse_crb(parentid, values10))
+      np.testing.assert_array_equal(vec6.numpy(), _reverse_cfrc(parentid, values6))
+
   def test_mocap_kinematics(self):
     """Tests that mocap bodies and child bodies are correctly updated after mocap_pos changes.
 
