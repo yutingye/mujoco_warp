@@ -728,6 +728,12 @@ _CCD_ROLE_BOX_MESH = 0
 _CCD_ROLE_MESH_MESH = 1
 _CCD_ROLE_COUNT = 2
 _CCD_ROLE_COUNT_OFFSET = _CCD_PAIR_TYPE_COUNT
+_CCD_MESH_ROLE_LIGHT_COUNT = _CCD_ROLE_COUNT_OFFSET + _CCD_ROLE_COUNT
+_CCD_MESH_ROLE_HEAVY_COUNT = _CCD_MESH_ROLE_LIGHT_COUNT + 1
+_CCD_COST_BUCKET_COUNT = 2
+_CCD_MESH_ROLE_BUCKET_NONE = -1
+_CCD_MESH_ROLE_BUCKET_LIGHT = 0
+_CCD_MESH_ROLE_BUCKET_HEAVY = 1
 _MESH_EPA_WARP_BLOCK_DIM = 64
 _MESH_EPA_SUBWARP_WIDTH = 4
 _MESH_EPA_WARP_MIN_BLOCKS_PER_SM = 9
@@ -814,11 +820,14 @@ def ccd_role_queue_kernel_builder(
   def ccd_role_queue(
     # Model:
     geom_type: wp.array[int],
+    geom_dataid: wp.array2d[int],
+    mesh_vertnum: wp.array[int],
     # Data in:
     ncollision_in: wp.array[int],
     # In:
     queue_capacity_in: int,
     grid_stride_in: int,
+    mesh_pair_vertex_cost_limit_in: int,
     collision_pair_in: wp.array[wp.vec2i],
     collision_worldid_in: wp.array[int],
     # Data out:
@@ -843,7 +852,16 @@ def ccd_role_queue_kernel_builder(
       elif geomtype1 == GeomType.MESH and geomtype2 == GeomType.MESH:
         queueid = wp.atomic_add(nccd_out, _CCD_ROLE_COUNT_OFFSET + _CCD_ROLE_MESH_MESH, 1)
         if queueid < queue_capacity_in:
-          mesh_mesh_collisionid_out[queueid] = collisionid
+          dataid_setid = collision_worldid_in[collisionid] % geom_dataid.shape[0]
+          dataid1 = geom_dataid[dataid_setid, geoms[0]]
+          dataid2 = geom_dataid[dataid_setid, geoms[1]]
+          pair_vertex_cost = mesh_vertnum[dataid1] + mesh_vertnum[dataid2]
+          if pair_vertex_cost <= mesh_pair_vertex_cost_limit_in:
+            bucketid = wp.atomic_add(nccd_out, _CCD_MESH_ROLE_LIGHT_COUNT, 1)
+            mesh_mesh_collisionid_out[bucketid] = collisionid
+          else:
+            bucketid = wp.atomic_add(nccd_out, _CCD_MESH_ROLE_HEAVY_COUNT, 1)
+            mesh_mesh_collisionid_out[queue_capacity_in - 1 - bucketid] = collisionid
 
       if queueid >= queue_capacity_in:
         if wp.static(warn_overflow):
@@ -1298,12 +1316,17 @@ def ccd_split_kernel_builder(
   warn_overflow: bool,
   producer_min_blocks_per_sm: int = 0,
   skip_light_mesh_epa_queue: bool = False,
+  mesh_role_bucket: int = _CCD_MESH_ROLE_BUCKET_NONE,
 ):
   """Build separate GJK, EPA, and contact kernels for profiled convex roles."""
   if geomtype1 == GeomType.BOX and geomtype2 == GeomType.MESH:
     role_index = _CCD_ROLE_BOX_MESH
+    if mesh_role_bucket != _CCD_MESH_ROLE_BUCKET_NONE:
+      raise ValueError("BOX-MESH split producer does not accept a MESH-MESH cost bucket")
   elif geomtype1 == GeomType.MESH and geomtype2 == GeomType.MESH:
     role_index = _CCD_ROLE_MESH_MESH
+    if mesh_role_bucket not in (_CCD_MESH_ROLE_BUCKET_LIGHT, _CCD_MESH_ROLE_BUCKET_HEAVY):
+      raise ValueError("MESH-MESH split producer requires a light or heavy cost bucket")
   else:
     raise ValueError("split CCD kernels are only supported for BOX-MESH and MESH-MESH roles")
   ConvexCcdLaunchConfig(min_blocks_per_sm=min_blocks_per_sm).validate(block_dim)
@@ -1509,8 +1532,15 @@ def ccd_split_kernel_builder(
     tid = wp.tid()
     # The validated split envelope guarantees role queues and EPA scratch have
     # the same capacity, so the existing naccdmax argument bounds both.
-    count = wp.min(nccd_in[_CCD_ROLE_COUNT_OFFSET + role_index], naccdmax_in)
+    count_index = _CCD_ROLE_COUNT_OFFSET + role_index
+    if wp.static(mesh_role_bucket == _CCD_MESH_ROLE_BUCKET_LIGHT):
+      count_index = _CCD_MESH_ROLE_LIGHT_COUNT
+    elif wp.static(mesh_role_bucket == _CCD_MESH_ROLE_BUCKET_HEAVY):
+      count_index = _CCD_MESH_ROLE_HEAVY_COUNT
+    count = wp.min(nccd_in[count_index], naccdmax_in)
     for queueid in range(tid, count, grid_stride_in):
+      if wp.static(mesh_role_bucket == _CCD_MESH_ROLE_BUCKET_HEAVY):
+        queueid = naccdmax_in - 1 - queueid
       collisionid = role_collisionid_in[queueid]
       geoms = collision_pair_in[collisionid]
       worldid = collision_worldid_in[collisionid]
@@ -2085,10 +2115,11 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
   use_mesh_epa_warp = _mesh_epa_warp_cooperative_enabled()
 
   # Per-pair EPA counts. Split CCD appends two role counts to the same resettable
-  # allocation so GJK producers do not need another array argument.
+  # allocation. Two more counters partition the MESH-MESH role queue from
+  # opposite ends without another classification scan or launch.
   nccd_size = _CCD_PAIR_TYPE_COUNT
   if use_split_ccd and nboxmesh + nmeshmesh > 0:
-    nccd_size += _CCD_ROLE_COUNT
+    nccd_size += _CCD_ROLE_COUNT + _CCD_COST_BUCKET_COUNT
   nccd = wp.zeros(nccd_size, dtype=int)
 
   # epa_vert: vertices in EPA polytope
@@ -2252,9 +2283,12 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
       block_dim=m.block_dim.convex_ccd,
       inputs=[
         m.geom_type,
+        m.geom_dataid,
+        m.mesh_vertnum,
         d.ncollision,
         d.naconmax,
         role_queue_grid,
+        m.mesh_ccd_vertex_cost_threshold,
         ctx.collision_pair,
         ctx.collision_worldid,
       ],
@@ -2270,6 +2304,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
       if use_split_ccd and ((g1 == GeomType.BOX and g2 == GeomType.MESH) or (g1 == GeomType.MESH and g2 == GeomType.MESH)):
         split_role_collisionid = split_box_mesh_collisionid if g1 == GeomType.BOX else split_mesh_mesh_collisionid
         use_mesh_epa_warp_role = use_mesh_epa_warp and g1 == GeomType.MESH and g2 == GeomType.MESH
+        mesh_role_bucket = _CCD_MESH_ROLE_BUCKET_HEAVY if g1 == GeomType.MESH else _CCD_MESH_ROLE_BUCKET_NONE
         gjk_k, epa_k, contact_k = ccd_split_kernel_builder(
           g1,
           g2,
@@ -2282,7 +2317,24 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           bool(m.opt.warn_overflow),
           _CCD_PHASE_SPLIT_PRODUCER_MIN_BLOCKS_PER_SM,
           use_mesh_epa_warp_role,
+          mesh_role_bucket,
         )
+        light_mesh_gjk_k = None
+        if g1 == GeomType.MESH:
+          light_mesh_gjk_k = ccd_split_kernel_builder(
+            g1,
+            g2,
+            m.opt.ccd_iterations,
+            epa_iterations,
+            use_multiccd,
+            geomgeomid,
+            m.block_dim.convex_ccd,
+            m.convex_ccd_launch.min_blocks_per_sm,
+            bool(m.opt.warn_overflow),
+            _CCD_PHASE_SPLIT_PRODUCER_MIN_BLOCKS_PER_SM,
+            use_mesh_epa_warp_role,
+            _CCD_MESH_ROLE_BUCKET_LIGHT,
+          )[0]
         cooperative_epa_k = None
         if use_mesh_epa_warp_role:
           cooperative_epa_k = ccd_mesh_epa_warp_kernel_builder(
@@ -2297,44 +2349,57 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           m.block_dim.convex_ccd,
           m.convex_ccd_launch,
         )
+        gjk_inputs = [
+          m.opt.ccd_tolerance,
+          m.geom_dataid,
+          m.geom_size,
+          m.geom_margin,
+          m.geom_gap,
+          m.mesh_vertadr,
+          m.mesh_vertnum,
+          m.mesh_graphadr,
+          m.mesh_vert,
+          m.mesh_graph,
+          m.mesh_polynum,
+          m.mesh_polyadr,
+          m.mesh_polynormal,
+          m.mesh_polyvertadr,
+          m.mesh_polyvertnum,
+          m.mesh_polyvert,
+          m.mesh_polymapadr,
+          m.mesh_polymapnum,
+          m.mesh_polymap,
+          m.pair_margin,
+          m.pair_gap,
+          d.geom_xpos,
+          d.geom_xmat,
+          d.naccdmax,
+          ccd_grid,
+          split_role_collisionid,
+          ctx.collision_pair,
+          ctx.collision_pairid,
+          ctx.collision_worldid,
+          nccd,
+        ]
+        gjk_outputs = [split_epa_collisionid, split_gjk_result, split_phase_result, d.overflow]
+        # Static heavy/light kernels keep each warp cost-coherent without
+        # carrying a bucket branch through GJK. Same-stream launch order also
+        # appends penetrating pairs to the EPA queue heavy-first.
         wp.launch(
           gjk_k,
           dim=ccd_grid,
           block_dim=m.block_dim.convex_ccd,
-          inputs=[
-            m.opt.ccd_tolerance,
-            m.geom_dataid,
-            m.geom_size,
-            m.geom_margin,
-            m.geom_gap,
-            m.mesh_vertadr,
-            m.mesh_vertnum,
-            m.mesh_graphadr,
-            m.mesh_vert,
-            m.mesh_graph,
-            m.mesh_polynum,
-            m.mesh_polyadr,
-            m.mesh_polynormal,
-            m.mesh_polyvertadr,
-            m.mesh_polyvertnum,
-            m.mesh_polyvert,
-            m.mesh_polymapadr,
-            m.mesh_polymapnum,
-            m.mesh_polymap,
-            m.pair_margin,
-            m.pair_gap,
-            d.geom_xpos,
-            d.geom_xmat,
-            d.naccdmax,
-            ccd_grid,
-            split_role_collisionid,
-            ctx.collision_pair,
-            ctx.collision_pairid,
-            ctx.collision_worldid,
-            nccd,
-          ],
-          outputs=[split_epa_collisionid, split_gjk_result, split_phase_result, d.overflow],
+          inputs=gjk_inputs,
+          outputs=gjk_outputs,
         )
+        if light_mesh_gjk_k is not None:
+          wp.launch(
+            light_mesh_gjk_k,
+            dim=ccd_grid,
+            block_dim=m.block_dim.convex_ccd,
+            inputs=gjk_inputs,
+            outputs=gjk_outputs,
+          )
         epa_launch_dim = ccd_grid
         epa_worker_count = ccd_grid
         epa_cooperative_limit = 0

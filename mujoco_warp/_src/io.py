@@ -15,7 +15,7 @@
 
 import dataclasses
 import warnings
-from typing import Any, Optional, Sequence
+from typing import Any, Iterable, Optional, Sequence
 
 import mujoco
 import numpy as np
@@ -41,6 +41,40 @@ wp.set_module_options({"default_grid_stride": False})
 def _is_array_spec(typ) -> bool:
   """Check if a type annotation is an array spec (wp.array instance or bracket annotation)."""
   return isinstance(typ, wp.array) or type(typ).__name__ == "_ArrayAnnotation"
+
+
+def _mesh_ccd_vertex_cost_threshold(costs: Iterable[int]) -> int:
+  """Split static mesh-pair costs into two nontrivial minimum-SSE clusters."""
+  sorted_costs = sorted(int(cost) for cost in costs)
+  count = len(sorted_costs)
+  if count == 0:
+    return 0
+  if count == 1:
+    return sorted_costs[0]
+
+  # Avoid making a singleton outlier its own launch tail. The production model
+  # has hundreds of pairs in either cluster, while small test models may use one.
+  minimum_cluster_size = min(max(2, count // 8), count // 2)
+  prefix_sum = [0]
+  prefix_square_sum = [0]
+  for cost in sorted_costs:
+    prefix_sum.append(prefix_sum[-1] + cost)
+    prefix_square_sum.append(prefix_square_sum[-1] + cost * cost)
+
+  def cluster_sse(start: int, end: int) -> float:
+    cluster_count = end - start
+    cluster_sum = prefix_sum[end] - prefix_sum[start]
+    cluster_square_sum = prefix_square_sum[end] - prefix_square_sum[start]
+    return cluster_square_sum - cluster_sum * cluster_sum / cluster_count
+
+  best_split = minimum_cluster_size
+  best_sse = float("inf")
+  for split in range(minimum_cluster_size, count - minimum_cluster_size + 1):
+    sse = cluster_sse(0, split) + cluster_sse(split, count)
+    if sse < best_sse:
+      best_split = split
+      best_sse = sse
+  return sorted_costs[best_split - 1]
 
 
 def _mark_batched(obj):
@@ -689,6 +723,14 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       minlength=len(types.GeomType) * (len(types.GeomType) + 1) // 2,
     )
   )
+  mesh_mesh_vertex_costs = (
+    int(mjm.mesh_vertnum[mjm.geom_dataid[geom1[i]]]) + int(mjm.mesh_vertnum[mjm.geom_dataid[geom2[i]]])
+    for i in np.arange(len(geom1))
+    if nxn_include[i]
+    and mjm.geom_type[geom1[i]] == mujoco.mjtGeom.mjGEOM_MESH
+    and mjm.geom_type[geom2[i]] == mujoco.mjtGeom.mjGEOM_MESH
+  )
+  m.mesh_ccd_vertex_cost_threshold = _mesh_ccd_vertex_cost_threshold(mesh_mesh_vertex_costs)
 
   # check for unsupported margin + multicontact / box-box CCD combinations
   use_multiccd = (mjm.opt.disableflags & types.DisableBit.MULTICCD) == 0

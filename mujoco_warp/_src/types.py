@@ -1413,6 +1413,8 @@ class Model:
     nxn_pairid_filtered: active subset of nxn_pairid
     geom_pair_type_count: count of max number of each
                           potential collision
+    mesh_ccd_vertex_cost_threshold: minimum-SSE split of summed vertex counts
+                                    for model-static mesh-mesh pairs
     geom_plugin_index: geom index in plugin array            (ngeom,)
     eq_connect_adr: eq_* addresses of type `CONNECT`
     eq_wld_adr: eq_* addresses of type `WELD`
@@ -1893,6 +1895,7 @@ class Model:
   nxn_pairid: wp.array[wp.vec2i]
   nxn_pairid_filtered: wp.array[wp.vec2i]
   geom_pair_type_count: tuple[int, ...]
+  mesh_ccd_vertex_cost_threshold: int
   geom_plugin_index: array("ngeom", int)
   eq_connect_adr: wp.array[int]
   eq_wld_adr: wp.array[int]

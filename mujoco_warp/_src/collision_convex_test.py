@@ -43,6 +43,14 @@ _CUBE_MESH = """
     vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
 </asset>
 """
+_MIXED_COST_MESHES = """
+<asset>
+  <mesh name="cube" scale="0.5 0.5 0.5"
+    vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
+  <mesh name="tetra" scale="0.5 0.5 0.5"
+    vertex="1 1 1  1 -1 -1  -1 1 -1  -1 -1 1"/>
+</asset>
+"""
 
 _SPLIT_BOX_MESH_FIXTURE = f"""
   <mujoco>{_CUBE_MESH}<worldbody>
@@ -65,6 +73,13 @@ _SPLIT_GRAPH_MESH_MESH_FIXTURE = """
   </worldbody>
 </mujoco>
 """
+_SPLIT_MIXED_COST_MESH_MESH_FIXTURE = f"""
+<mujoco>{_MIXED_COST_MESHES}<worldbody>
+  <body><freejoint/><geom type="mesh" mesh="tetra"/></body>
+  <body pos="0.1 0 0"><freejoint/><geom type="mesh" mesh="cube"/></body>
+  <body pos="-0.1 0 0"><freejoint/><geom type="mesh" mesh="cube"/></body>
+</worldbody></mujoco>
+"""
 _SPLIT_BOTH_HOT_ROLES_FIXTURE = f"""
 <mujoco>{_CUBE_MESH}<worldbody>
   <body><freejoint/><geom type="box" size="0.5 0.5 0.5"/></body>
@@ -86,6 +101,7 @@ _SPLIT_DETERMINISTIC_FIXTURE = f"""
 _SPLIT_PARITY_FIXTURES = {
   "box_mesh": _SPLIT_BOX_MESH_FIXTURE,
   "mesh_mesh": _SPLIT_MESH_MESH_FIXTURE,
+  "mixed_cost_mesh_mesh": _SPLIT_MIXED_COST_MESH_MESH_FIXTURE,
   "both_hot_roles": _SPLIT_BOTH_HOT_ROLES_FIXTURE,
 }
 
@@ -151,12 +167,31 @@ def _forward_snapshot(data):
 
 
 class ConvexCcdLaunchTest(parameterized.TestCase):
-  def _role_queue_snapshot(self, geom_type, collision_pair, collision_worldid, ncollision, queue_capacity):
+  def _role_queue_snapshot(
+    self,
+    geom_type,
+    collision_pair,
+    collision_worldid,
+    ncollision,
+    queue_capacity,
+    *,
+    geom_dataid=None,
+    mesh_vertnum=None,
+    mesh_pair_vertex_cost_limit=2,
+    include_bucket_counts=False,
+  ):
     with wp.ScopedDevice("cpu"):
-      nccd = wp.zeros(collision_convex._CCD_PAIR_TYPE_COUNT + collision_convex._CCD_ROLE_COUNT, dtype=int)
+      nccd = wp.zeros(
+        collision_convex._CCD_PAIR_TYPE_COUNT + collision_convex._CCD_ROLE_COUNT + collision_convex._CCD_COST_BUCKET_COUNT,
+        dtype=int,
+      )
       box_mesh_collisionid = wp.full(queue_capacity, -1, dtype=int)
       mesh_mesh_collisionid = wp.full(queue_capacity, -1, dtype=int)
       overflow = wp.zeros(max(collision_worldid) + 1 if collision_worldid else 1, dtype=int)
+      if geom_dataid is None:
+        geom_dataid = [[0] * len(geom_type)]
+      if mesh_vertnum is None:
+        mesh_vertnum = [1]
       collision_pair = np.asarray(collision_pair, dtype=np.int32)
       if collision_pair.size == 0:
         collision_pair = np.full((1, 2), -1, dtype=np.int32)
@@ -168,20 +203,29 @@ class ConvexCcdLaunchTest(parameterized.TestCase):
         block_dim=64,
         inputs=[
           wp.array(np.asarray(geom_type, dtype=np.int32), dtype=int),
+          wp.array(np.asarray(geom_dataid, dtype=np.int32), dtype=int, ndim=2),
+          wp.array(np.asarray(mesh_vertnum, dtype=np.int32), dtype=int),
           wp.array(np.asarray([ncollision], dtype=np.int32), dtype=int),
           queue_capacity,
           max(1, ncollision),
+          mesh_pair_vertex_cost_limit,
           wp.array(collision_pair, dtype=wp.vec2i),
           wp.array(collision_worldid, dtype=int),
         ],
         outputs=[overflow, nccd, box_mesh_collisionid, mesh_mesh_collisionid],
       )
-      return (
-        nccd.numpy()[collision_convex._CCD_ROLE_COUNT_OFFSET :],
+      counts = nccd.numpy()
+      result = (
+        counts[
+          collision_convex._CCD_ROLE_COUNT_OFFSET : collision_convex._CCD_ROLE_COUNT_OFFSET + collision_convex._CCD_ROLE_COUNT
+        ],
         box_mesh_collisionid.numpy(),
         mesh_mesh_collisionid.numpy(),
         overflow.numpy(),
       )
+      if not include_bucket_counts:
+        return result
+      return result + (counts[collision_convex._CCD_MESH_ROLE_LIGHT_COUNT : collision_convex._CCD_MESH_ROLE_HEAVY_COUNT + 1],)
 
   def test_role_queue_classifies_interleaved_candidates_by_original_id(self):
     role_count, box_mesh, mesh_mesh, overflow = self._role_queue_snapshot(
@@ -211,6 +255,26 @@ class ConvexCcdLaunchTest(parameterized.TestCase):
     np.testing.assert_array_equal(mesh_mesh, [-1, -1])
     np.testing.assert_array_equal(overflow, [0])
 
+  def test_role_queue_partitions_interleaved_mesh_pairs_by_vertex_cost(self):
+    role_count, box_mesh, mesh_mesh, overflow, bucket_count = self._role_queue_snapshot(
+      [GeomType.MESH.value] * 4,
+      [(0, 2), (0, 1), (2, 3), (1, 1)],
+      [0, 0, 0, 0],
+      ncollision=4,
+      queue_capacity=4,
+      geom_dataid=[[0, 1, 2, 3]],
+      mesh_vertnum=[4, 5, 20, 30],
+      mesh_pair_vertex_cost_limit=20,
+      include_bucket_counts=True,
+    )
+
+    np.testing.assert_array_equal(role_count, [0, 4])
+    np.testing.assert_array_equal(bucket_count, [2, 2])
+    np.testing.assert_array_equal(np.sort(mesh_mesh[:2]), [1, 3])
+    np.testing.assert_array_equal(np.sort(mesh_mesh[-2:]), [0, 2])
+    np.testing.assert_array_equal(box_mesh, [-1, -1, -1, -1])
+    np.testing.assert_array_equal(overflow, [0])
+
   def test_role_queue_accepts_exact_capacity(self):
     role_count, box_mesh, mesh_mesh, overflow = self._role_queue_snapshot(
       [GeomType.BOX.value, GeomType.MESH.value, GeomType.MESH.value],
@@ -238,6 +302,26 @@ class ConvexCcdLaunchTest(parameterized.TestCase):
     np.testing.assert_array_equal(np.sort(box_mesh), [0, 1])
     np.testing.assert_array_equal(mesh_mesh, [-1, -1])
     np.testing.assert_array_equal(overflow, [0, int(OverflowType.CCD)])
+
+  def test_role_queue_mesh_buckets_report_overflow_without_overlap(self):
+    role_count, box_mesh, mesh_mesh, overflow, bucket_count = self._role_queue_snapshot(
+      [GeomType.MESH.value] * 4,
+      [(0, 1), (2, 3), (0, 2)],
+      [0, 0, 0],
+      ncollision=3,
+      queue_capacity=2,
+      geom_dataid=[[0, 1, 2, 3]],
+      mesh_vertnum=[4, 5, 20, 30],
+      mesh_pair_vertex_cost_limit=20,
+      include_bucket_counts=True,
+    )
+
+    np.testing.assert_array_equal(role_count, [0, 3])
+    self.assertEqual(int(bucket_count.sum()), 2)
+    self.assertEqual(len(set(mesh_mesh.tolist())), 2)
+    self.assertTrue(np.all(mesh_mesh >= 0))
+    np.testing.assert_array_equal(box_mesh, [-1, -1])
+    np.testing.assert_array_equal(overflow, [int(OverflowType.CCD)])
 
   def test_role_queue_launch_precedes_each_split_role_pipeline(self):
     launch_keys = []
@@ -281,6 +365,7 @@ class ConvexCcdLaunchTest(parameterized.TestCase):
         "ccd_split_kernel_builder__locals__ccd_epa_consumer",
         "ccd_split_kernel_builder__locals__ccd_contact_writer",
         "ccd_split_kernel_builder__locals__ccd_gjk_producer",
+        "ccd_split_kernel_builder__locals__ccd_gjk_producer",
         "ccd_split_kernel_builder__locals__ccd_epa_consumer",
         "ccd_split_kernel_builder__locals__ccd_contact_writer",
       ],
@@ -293,21 +378,23 @@ class ConvexCcdLaunchTest(parameterized.TestCase):
         [
           GeomType.BOX.value,
           GeomType.MESH.value,
-          GeomType.SPHERE.value,
+          GeomType.MESH.value,
+          GeomType.MESH.value,
         ],
         dtype=np.int32,
       ),
       dtype=int,
     )
     collision_pair = wp.array(
-      np.asarray([(0, 1), (1, 1), (2, 0)], dtype=np.int32),
+      np.asarray([(0, 1), (1, 2), (2, 3)], dtype=np.int32),
       dtype=wp.vec2i,
     )
     collision_worldid = wp.zeros(3, dtype=int)
     ncollision = wp.array(np.asarray([3], dtype=np.int32), dtype=int)
+    geom_dataid = wp.array(np.asarray([[0, 0, 1, 2]], dtype=np.int32), dtype=int, ndim=2)
+    mesh_vertnum = wp.array(np.asarray([1, 1, 20], dtype=np.int32), dtype=int)
     nccd = wp.empty(
-      collision_convex._CCD_PAIR_TYPE_COUNT
-      + collision_convex._CCD_ROLE_COUNT,
+      collision_convex._CCD_PAIR_TYPE_COUNT + collision_convex._CCD_ROLE_COUNT + collision_convex._CCD_COST_BUCKET_COUNT,
       dtype=int,
     )
     box_mesh_collisionid = wp.full(3, -1, dtype=int)
@@ -323,9 +410,12 @@ class ConvexCcdLaunchTest(parameterized.TestCase):
         block_dim=64,
         inputs=[
           geom_type,
+          geom_dataid,
+          mesh_vertnum,
           ncollision,
           3,
           3,
+          10,
           collision_pair,
           collision_worldid,
         ],
@@ -335,12 +425,14 @@ class ConvexCcdLaunchTest(parameterized.TestCase):
     def replay_count(count: int) -> np.ndarray:
       ncollision.assign(np.asarray([count], dtype=np.int32))
       wp.capture_launch(capture.graph)
-      return nccd.numpy()[collision_convex._CCD_ROLE_COUNT_OFFSET :]
+      counts = nccd.numpy()
+      return counts[collision_convex._CCD_ROLE_COUNT_OFFSET : collision_convex._CCD_MESH_ROLE_HEAVY_COUNT + 1]
 
-    np.testing.assert_array_equal(replay_count(3), [1, 1])
-    np.testing.assert_array_equal(replay_count(1), [1, 0])
-    np.testing.assert_array_equal(replay_count(0), [0, 0])
-    np.testing.assert_array_equal(replay_count(3), [1, 1])
+    np.testing.assert_array_equal(replay_count(3), [1, 2, 1, 1])
+    np.testing.assert_array_equal(replay_count(2), [1, 1, 1, 0])
+    np.testing.assert_array_equal(replay_count(1), [1, 0, 0, 0])
+    np.testing.assert_array_equal(replay_count(0), [0, 0, 0, 0])
+    np.testing.assert_array_equal(replay_count(3), [1, 2, 1, 1])
 
   def test_phase_split_kernels_use_lean_launches(self):
     kernels = collision_convex.ccd_split_kernel_builder(
@@ -612,6 +704,46 @@ class ConvexCcdLaunchTest(parameterized.TestCase):
     self.assertGreater(baseline["ncon"], 0)
     _assert_contact_snapshots_equal(self, split, baseline)
 
+  def test_phase_split_mixed_cost_meshes_feed_epa_heavy_first(self):
+    def collision_snapshot(enabled, record_buckets=False):
+      bucket_counts = []
+      epa_counts = []
+      launch = wp.launch
+
+      def record_launch(*args, **kwargs):
+        kernel = kwargs.get("kernel", args[0] if args else None)
+        result = launch(*args, **kwargs)
+        if record_buckets and kernel.key == "ccd_role_queue_kernel_builder__locals__ccd_role_queue":
+          counts = kwargs["outputs"][1].numpy()
+          bucket_counts.append(
+            counts[collision_convex._CCD_MESH_ROLE_LIGHT_COUNT : collision_convex._CCD_MESH_ROLE_HEAVY_COUNT + 1].copy()
+          )
+        elif record_buckets and kernel.key == "ccd_split_kernel_builder__locals__ccd_gjk_producer":
+          counts = kwargs["inputs"][-1].numpy()
+          epa_counts.append(int(np.max(counts[: collision_convex._CCD_PAIR_TYPE_COUNT])))
+        return result
+
+      with (
+        mock.patch.dict(
+          os.environ,
+          {collision_convex.CCD_PHASE_SPLIT_ENV: "1" if enabled else "0"},
+        ),
+        mock.patch.object(wp, "launch", side_effect=record_launch),
+        wp.ScopedDevice("cpu"),
+      ):
+        _, _, model, data = test_data.fixture(xml=_SPLIT_MIXED_COST_MESH_MESH_FIXTURE)
+        self.assertEqual(model.mesh_ccd_vertex_cost_threshold, 12)
+        mjwarp.collision(model, data)
+        return _contact_snapshot(data), bucket_counts, epa_counts
+
+    baseline, _, _ = collision_snapshot(False)
+    split, bucket_counts, epa_counts = collision_snapshot(True, record_buckets=True)
+    np.testing.assert_array_equal(bucket_counts, [[2, 1]])
+    # The heavy cube-cube pair reaches EPA in the first producer launch; both
+    # lighter tetra-cube pairs append after it in the second launch.
+    np.testing.assert_array_equal(epa_counts, [1, 3])
+    _assert_contact_snapshots_equal(self, split, baseline)
+
   @parameterized.named_parameters(
     ("box_mesh", _SPLIT_BOX_MESH_FIXTURE),
     ("mesh_mesh", _SPLIT_MESH_MESH_FIXTURE),
@@ -681,6 +813,7 @@ class ConvexCcdLaunchTest(parameterized.TestCase):
   @parameterized.named_parameters(
     ("cube", _SPLIT_MESH_MESH_FIXTURE),
     ("graph_backed", _SPLIT_GRAPH_MESH_MESH_FIXTURE),
+    ("mixed_cost", _SPLIT_MIXED_COST_MESH_MESH_FIXTURE),
   )
   @absltest.skipIf(not wp.get_device().is_cuda, "Skipping test that requires GPU.")
   def test_mesh_epa_warp_matches_scalar_phase_split_contacts_on_cuda(self, xml):

@@ -458,6 +458,20 @@ _MESH_RANDOMIZE_XML = """
 
 
 class IOTest(parameterized.TestCase):
+  @parameterized.named_parameters(
+    ("empty", (), 0),
+    ("single", (17,), 17),
+    ("separated_clusters", (1, 2, 3, 100, 101), 3),
+    ("bounded_outlier_cluster", tuple(range(1, 16)) + (1000,), 14),
+  )
+  def test_mesh_ccd_vertex_cost_threshold(self, costs, expected):
+    self.assertEqual(io._mesh_ccd_vertex_cost_threshold(costs), expected)
+
+  def test_put_model_without_mesh_pairs_has_zero_ccd_vertex_cost_threshold(self):
+    mjm = mujoco.MjModel.from_xml_string('<mujoco><worldbody><geom type="sphere" size="0.1"/></worldbody></mujoco>')
+
+    self.assertEqual(put_model(mjm).mesh_ccd_vertex_cost_threshold, 0)
+
   @parameterized.parameters((47, 48), (48, 64), (63, 64), (64, 80))
   def test_augmented_cholesky_padding(self, nv, expected):
     _, nv_pad = io._get_padded_sizes(nv, 0, False, types.TILE_SIZE_JTDAJ_DENSE, augment_cholesky=True)
