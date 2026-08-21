@@ -345,6 +345,45 @@ def _epa_support(
 
 
 @wp.func
+def _epa_mesh_support_warp(
+  pt: Polytope, idx: int, geom1: Geom, geom2: Geom, dir: wp.vec3, lane: int, support_index: int
+) -> Tuple[int, int, int]:
+  """Evaluate the two mesh supports concurrently in lanes zero and one."""
+  geom = geom1
+  support_dir = dir
+  if lane == 1:
+    geom = geom2
+    support_dir = -dir
+  geom.index = support_index
+
+  sp = SupportPoint()
+  sp.point = wp.vec3()
+  sp.cached_index = -1
+  sp.vertex_index = -1
+  if lane < 2:
+    sp = support(geom, GeomType.MESH, support_dir)
+    support_index = sp.cached_index
+
+  point2 = wp.vec3(
+    _epa_subwarp_shfl_down_float(sp.point[0], 1),
+    _epa_subwarp_shfl_down_float(sp.point[1], 1),
+    _epa_subwarp_shfl_down_float(sp.point[2], 1),
+  )
+  index2 = _epa_subwarp_shfl_down_int(sp.cached_index, 1)
+  vertex_index2 = _epa_subwarp_shfl_down_int(sp.vertex_index, 1)
+
+  index1 = int(-1)
+  if lane == 0:
+    pt.vert[2 * idx] = sp.point
+    pt.vert_index[2 * idx] = sp.vertex_index
+    pt.vert[2 * idx + 1] = point2
+    pt.vert_index[2 * idx + 1] = vertex_index2
+    index1 = sp.cached_index
+
+  return index1, index2, support_index
+
+
+@wp.func
 def _linear_combine(n: int, scl: wp.vec4, mat: mat43) -> wp.vec3:
   if n == 1:
     return scl[0] * mat[0]
@@ -1612,6 +1651,11 @@ def _epa_mesh_warp(
     state.stop = 0
   state = _epa_broadcast_state(state)
   pt = _epa_apply_warp_state(pt, state)
+  support_index = int(-1)
+  if lane == 0:
+    support_index = geom1.index
+  elif lane == 1:
+    support_index = geom2.index
 
   # The face vertices use 10-bit indices, so retain the scalar 1000-iteration cap.
   epa_iterations = wp.min(epa_iterations, 1000)
@@ -1621,16 +1665,19 @@ def _epa_mesh_warp(
       state.pidx = state.idx
       state.idx = closest.faceid
       state.lower2 = closest.norm2
-      if state.lower2 > state.upper2 or state.idx == 2147483647:
+    if closest.norm2 > state.upper2 or closest.faceid == 2147483647:
+      if lane == 0:
         state.idx = state.pidx
         state.stop = 1
-      elif state.lower2 <= 0.0:
+    elif closest.norm2 <= 0.0:
+      if lane == 0:
         state.stop = 1
-      else:
-        lower = wp.sqrt(state.lower2)
-        wi = state.nvert
-        face_pr = pt.face_pr[state.idx]
-        i1, i2 = _epa_support(pt, wi, geom1, geom2, geomtype1, geomtype2, face_pr / lower)
+    else:
+      lower = wp.sqrt(closest.norm2)
+      wi = state.nvert
+      face_pr = pt.face_pr[closest.faceid]
+      i1, i2, support_index = _epa_mesh_support_warp(pt, wi, geom1, geom2, face_pr / lower, lane, support_index)
+      if lane == 0:
         w = pt.vert[2 * wi] - pt.vert[2 * wi + 1]
         geom1.index = i1
         geom2.index = i2

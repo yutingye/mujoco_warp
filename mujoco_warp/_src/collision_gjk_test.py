@@ -22,6 +22,7 @@ from mujoco_warp import Data
 from mujoco_warp import GeomType
 from mujoco_warp import Model
 from mujoco_warp import test_data
+from mujoco_warp._src import collision_gjk
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_gjk import ccd
 from mujoco_warp._src.collision_gjk import multicontact
@@ -303,6 +304,214 @@ def _geom_dist(
 
 class GJKTest(parameterized.TestCase):
   """Tests for GJK/EPA."""
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "Skipping test that requires GPU.")
+  def test_mesh_epa_support_pair_matches_scalar_and_replays_cuda_graph(self):
+    vertex_count = 10
+    vertices1 = np.array(
+      [
+        [0.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [-2.0, 0.0, 0.0],
+        [0.0, 2.0, 0.0],
+        [0.0, -2.0, 0.0],
+        [0.0, 0.0, 2.0],
+        [0.0, 0.0, -2.0],
+        [2.0, 2.0, 0.0],
+        [-2.0, 2.0, 0.0],
+        [np.nan, np.nan, np.nan],
+      ],
+      dtype=np.float32,
+    )
+    vertices2 = np.array(
+      [
+        [0.0, 0.0, 0.0],
+        [3.0, 0.0, 0.0],
+        [-3.0, 0.0, 0.0],
+        [0.0, 3.0, 0.0],
+        [0.0, -3.0, 0.0],
+        [0.0, 0.0, 3.0],
+        [0.0, 0.0, -3.0],
+        [3.0, -3.0, 0.0],
+        [-3.0, -3.0, 0.0],
+        [np.nan, np.nan, np.nan],
+      ],
+      dtype=np.float32,
+    )
+    def complete_graph_record(vertex_indices):
+      edge_lists = np.tile(np.append(np.arange(vertex_count, dtype=np.int32), -1), vertex_count)
+      return np.concatenate(
+        (
+          np.array([vertex_count, vertex_count * vertex_count], dtype=np.int32),
+          np.arange(vertex_count, dtype=np.int32) * (vertex_count + 1),
+          np.array(vertex_indices, dtype=np.int32),
+          edge_lists,
+        )
+      )
+
+    graph1 = complete_graph_record(np.arange(vertex_count, dtype=np.int32))
+    graph2_vertex_indices = np.array([3, 8, 1, 6, 9, 0, 7, 2, 5, 4], dtype=np.int32)
+    graph2_adr = len(graph1)
+    graph = np.concatenate((graph1, complete_graph_record(graph2_vertex_indices)))
+    vertices = wp.array(np.concatenate((vertices1, vertices2)), dtype=wp.vec3)
+    mesh_graph = wp.array(graph, dtype=int)
+
+    @wp.func
+    def _test_mesh_geom(
+      vert: wp.array[wp.vec3], graph_in: wp.array[int], vertadr: int, cached_index: int, pos: wp.vec3
+    ) -> Geom:
+      geom = Geom()
+      geom.pos = pos
+      geom.rot = wp.identity(n=3, dtype=float)
+      geom.margin = 0.0
+      geom.index = cached_index
+      geom.vertadr = vertadr
+      geom.vertnum = vertex_count
+      geom.graphadr = 0
+      geom.vert = vert
+      geom.graph = graph_in
+      return geom
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _mesh_support_pair_kernel(
+      vert: wp.array[wp.vec3],
+      graph_in: wp.array[int],
+      direction: wp.array2d[wp.vec3],
+      cached_index: wp.array2d[int],
+      point_out: wp.array2d[wp.vec3],
+      vertex_index_out: wp.array2d[int],
+      cached_index_out: wp.array2d[int],
+    ):
+      tid = wp.tid()
+      lane = tid % 4
+      case = tid // 4
+      geom1 = _test_mesh_geom(vert, graph_in, 0, cached_index[case, 0], wp.vec3(0.25, -0.5, 0.75))
+      geom2 = _test_mesh_geom(vert, graph_in, vertex_count, cached_index[case, 1], wp.vec3(-0.75, 0.5, -0.25))
+      geom2.graphadr = graph2_adr
+      pt = collision_gjk.Polytope()
+      pt.vert = point_out[case]
+      pt.vert_index = vertex_index_out[case]
+      support_index = int(-1)
+      if lane == 0:
+        support_index = geom1.index
+      elif lane == 1:
+        support_index = geom2.index
+      for step in range(2):
+        index1, index2, support_index = collision_gjk._epa_mesh_support_warp(
+          pt, step, geom1, geom2, direction[case, step], lane, support_index
+        )
+        if lane == 0:
+          cached_index_out[case, 2 * step] = index1
+          cached_index_out[case, 2 * step + 1] = index2
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _mesh_support_scalar_kernel(
+      vert: wp.array[wp.vec3],
+      graph_in: wp.array[int],
+      direction: wp.array2d[wp.vec3],
+      cached_index: wp.array2d[int],
+      point_out: wp.array2d[wp.vec3],
+      vertex_index_out: wp.array2d[int],
+      cached_index_out: wp.array2d[int],
+    ):
+      case = wp.tid()
+      geom1 = _test_mesh_geom(vert, graph_in, 0, cached_index[case, 0], wp.vec3(0.25, -0.5, 0.75))
+      geom2 = _test_mesh_geom(vert, graph_in, vertex_count, cached_index[case, 1], wp.vec3(-0.75, 0.5, -0.25))
+      geom2.graphadr = graph2_adr
+      for step in range(2):
+        sp1 = support(geom1, GeomType.MESH, direction[case, step])
+        sp2 = support(geom2, GeomType.MESH, -direction[case, step])
+        point_out[case, 2 * step] = sp1.point
+        point_out[case, 2 * step + 1] = sp2.point
+        vertex_index_out[case, 2 * step] = sp1.vertex_index
+        vertex_index_out[case, 2 * step + 1] = sp2.vertex_index
+        cached_index_out[case, 2 * step] = sp1.cached_index
+        cached_index_out[case, 2 * step + 1] = sp2.cached_index
+        geom1.index = sp1.cached_index
+        geom2.index = sp2.cached_index
+
+    initial_directions = np.array(
+      [
+        [[1.0, 0.25, 0.1], [1.0, 0.0, 0.0]],
+        [[-0.25, 1.0, 0.1], [0.0, 1.0, 0.0]],
+        [[0.1, 0.25, 1.0], [0.0, 0.0, 1.0]],
+        [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
+      ],
+      dtype=np.float32,
+    )
+    initial_cached_indices = np.array([[0, 5], [7, 1], [8, 6], [7, 1]], dtype=np.int32)
+    changed_directions = np.array(
+      [
+        [[-1.0, 0.25, 0.1], [-1.0, 0.0, 0.0]],
+        [[0.25, -1.0, 0.1], [0.0, -1.0, 0.0]],
+        [[0.1, 0.25, -1.0], [0.0, 0.0, -1.0]],
+        [[-1.0, 0.0, 0.0], [-1.0, -1.0, 0.0]],
+      ],
+      dtype=np.float32,
+    )
+    changed_cached_indices = np.array([[0, 5], [0, 5], [0, 5], [2, 2]], dtype=np.int32)
+    expected_initial_vertex_indices = np.array(
+      [[7, 8, 7, 8], [8, 7, 8, 7], [5, 6, 5, 6], [7, 8, 7, 8]], dtype=np.int32
+    )
+    expected_initial_cached_indices = np.array(
+      [[7, 1, 7, 1], [8, 6, 8, 6], [5, 3, 5, 3], [7, 1, 7, 1]], dtype=np.int32
+    )
+    expected_changed_vertex_indices = np.array(
+      [[8, 7, 8, 7], [4, 3, 4, 3], [6, 5, 6, 5], [2, 1, 2, 1]], dtype=np.int32
+    )
+    expected_changed_cached_indices = np.array(
+      [[8, 6, 8, 6], [4, 0, 4, 0], [6, 8, 6, 8], [2, 2, 2, 2]], dtype=np.int32
+    )
+
+    direction = wp.array(initial_directions, dtype=wp.vec3)
+    cached_index = wp.array(initial_cached_indices, dtype=int)
+    cooperative_point = wp.empty((4, 4), dtype=wp.vec3)
+    cooperative_vertex_index = wp.empty((4, 4), dtype=int)
+    cooperative_cached_index = wp.empty((4, 4), dtype=int)
+    scalar_point = wp.empty((4, 4), dtype=wp.vec3)
+    scalar_vertex_index = wp.empty((4, 4), dtype=int)
+    scalar_cached_index = wp.empty((4, 4), dtype=int)
+
+    def launch_cooperative():
+      wp.launch(
+        _mesh_support_pair_kernel,
+        dim=16,
+        block_dim=32,
+        inputs=[vertices, mesh_graph, direction, cached_index],
+        outputs=[cooperative_point, cooperative_vertex_index, cooperative_cached_index],
+      )
+
+    def launch_scalar():
+      wp.launch(
+        _mesh_support_scalar_kernel,
+        dim=4,
+        inputs=[vertices, mesh_graph, direction, cached_index],
+        outputs=[scalar_point, scalar_vertex_index, scalar_cached_index],
+      )
+
+    def assert_matches_scalar(expected_vertex_indices, expected_cached_indices):
+      launch_scalar()
+      wp.synchronize()
+      np.testing.assert_array_equal(cooperative_vertex_index.numpy(), expected_vertex_indices)
+      np.testing.assert_array_equal(cooperative_cached_index.numpy(), expected_cached_indices)
+      np.testing.assert_array_equal(cooperative_vertex_index.numpy(), scalar_vertex_index.numpy())
+      np.testing.assert_array_equal(cooperative_cached_index.numpy(), scalar_cached_index.numpy())
+      np.testing.assert_array_equal(cooperative_point.numpy(), scalar_point.numpy())
+      self.assertFalse(np.isnan(cooperative_point.numpy()).any())
+
+    launch_cooperative()
+    wp.synchronize()
+    with wp.ScopedCapture() as capture:
+      launch_cooperative()
+    wp.capture_launch(capture.graph)
+    assert_matches_scalar(expected_initial_vertex_indices, expected_initial_cached_indices)
+    initial_points = cooperative_point.numpy().copy()
+
+    wp.copy(direction, wp.array(changed_directions, dtype=wp.vec3))
+    wp.copy(cached_index, wp.array(changed_cached_indices, dtype=int))
+    wp.capture_launch(capture.graph)
+    assert_matches_scalar(expected_changed_vertex_indices, expected_changed_cached_indices)
+    self.assertFalse(np.array_equal(cooperative_point.numpy(), initial_points))
 
   def test_spheres_distance(self):
     """Test distance between two spheres."""
