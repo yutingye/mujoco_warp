@@ -95,13 +95,13 @@ class BlockDim:
   energy_vel_kinetic: int = 32
   # smooth -- block tile-Cholesky widths
   cholesky_factorize: int = 32
-  cholesky_factorize_solve: int = 32
+  cholesky_factorize_solve: int = 64
   cholesky_solve: int = 64
   small_cholesky: int = 64
   solve_LD_sparse_fused: int = 128
   # solver
   update_gradient_cholesky: int = 64
-  update_gradient_cholesky_blocked: int = 32
+  update_gradient_cholesky_blocked: int = 64
   update_gradient_JTDAJ_sparse: int = 128
   update_gradient_JTDAJ_dense: int = 128
   linesearch_iterative: int = 32

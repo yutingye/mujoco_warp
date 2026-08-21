@@ -884,6 +884,98 @@ class SolverTest(parameterized.TestCase):
       _assert_eq(d.qfrc_constraint.numpy()[0], mjd.qfrc_constraint, "qfrc_constraint")
       _assert_eq(d.efc.force.numpy()[0, : mjd.nefc], mjd.efc_force, "efc_force")
 
+  @parameterized.named_parameters(
+    ("skip_unchanged_state", True, (3,), (4, 5)),
+    ("rebuild_unchanged_state", False, (2, 3), (4, 5, 6, 7)),
+  )
+  def test_update_gradient_cholesky_blocked_changed_partition(self, skip_noflip, factor_worlds, solve_worlds):
+    """Factor and solve kernels partition worlds without overwriting skipped outputs."""
+    matrix_size = 16
+    vector_size = matrix_size - 1
+    nworld = 8
+    done_np = np.array([True, True, False, False, False, False, False, False])
+    state_changed_np = np.array([1, 1, 0, 1, 1, 1, 0, 0], dtype=np.int32)
+    quad_changed_np = np.array([1, 0, 1, 1, 0, -1, 0, -1], dtype=np.int32)
+
+    grad_np = np.zeros((nworld, matrix_size, 1), dtype=np.float32)
+    for worldid in range(nworld):
+      grad_np[worldid, :vector_size, 0] = np.arange(1, vector_size + 1, dtype=np.float32) + worldid
+
+    h_np = np.repeat((4.0 * np.eye(matrix_size, dtype=np.float32))[None, :, :], nworld, axis=0)
+    hfactor_initial = np.repeat(np.eye(matrix_size, dtype=np.float32)[None, :, :], nworld, axis=0)
+    search_sentinel = np.float32(91.0)
+    search_dot_sentinel = np.float32(92.0)
+    decrement_sentinel = np.float32(93.0)
+
+    with wp.ScopedDevice("cpu"):
+      done = wp.array(done_np, dtype=bool)
+      state_changed = wp.array(state_changed_np, dtype=int)
+      quad_changed = wp.array(quad_changed_np, dtype=int)
+      grad = wp.array(grad_np, dtype=float)
+      h = wp.array(h_np, dtype=float)
+      hfactor = wp.array(hfactor_initial, dtype=float)
+      search = wp.full((nworld, vector_size, 1), search_sentinel, dtype=float)
+      search_dot = wp.full(nworld, search_dot_sentinel, dtype=float)
+      newton_decrement = wp.full(nworld, decrement_sentinel, dtype=float)
+
+      wp.launch_tiled(
+        solver._update_gradient_cholesky_blocked_factorize_changed(
+          types.TILE_SIZE_JTDAJ_DENSE, matrix_size, vector_size, skip_noflip
+        ),
+        dim=nworld,
+        inputs=[done, grad, h, quad_changed, state_changed, hfactor],
+        outputs=[search, search_dot, newton_decrement],
+        block_dim=64,
+      )
+      wp.launch_tiled(
+        solver._update_gradient_cholesky_blocked_solve_unchanged(
+          types.TILE_SIZE_JTDAJ_DENSE, matrix_size, vector_size, skip_noflip
+        ),
+        dim=nworld,
+        inputs=[done, grad, quad_changed, state_changed, hfactor],
+        outputs=[search, search_dot, newton_decrement],
+        block_dim=64,
+      )
+
+      search_result = search.numpy()[:, :, 0]
+      search_dot_result = search_dot.numpy()
+      decrement_result = newton_decrement.numpy()
+      hfactor_result = hfactor.numpy()
+
+    factor_worlds = set(factor_worlds)
+    solve_worlds = set(solve_worlds)
+    untouched_worlds = set(range(nworld)) - factor_worlds - solve_worlds
+    self.assertFalse(factor_worlds & solve_worlds)
+
+    for worldid in factor_worlds:
+      solution = grad_np[worldid, :vector_size, 0] / 4.0
+      np.testing.assert_allclose(search_result[worldid], -solution, rtol=1.0e-5, atol=1.0e-5)
+      np.testing.assert_allclose(search_dot_result[worldid], solution @ solution, rtol=1.0e-5, atol=1.0e-5)
+      np.testing.assert_allclose(
+        decrement_result[worldid], grad_np[worldid, :vector_size, 0] @ solution, rtol=1.0e-5, atol=1.0e-5
+      )
+      np.testing.assert_allclose(
+        hfactor_result[worldid, :vector_size, :vector_size],
+        2.0 * np.eye(vector_size, dtype=np.float32),
+        rtol=1.0e-5,
+        atol=1.0e-5,
+      )
+
+    for worldid in solve_worlds:
+      solution = grad_np[worldid, :vector_size, 0]
+      np.testing.assert_allclose(search_result[worldid], -solution, rtol=1.0e-5, atol=1.0e-5)
+      np.testing.assert_allclose(search_dot_result[worldid], solution @ solution, rtol=1.0e-5, atol=1.0e-5)
+      np.testing.assert_allclose(
+        decrement_result[worldid], grad_np[worldid, :vector_size, 0] @ solution, rtol=1.0e-5, atol=1.0e-5
+      )
+      np.testing.assert_array_equal(hfactor_result[worldid], hfactor_initial[worldid])
+
+    for worldid in untouched_worlds:
+      np.testing.assert_array_equal(search_result[worldid], search_sentinel)
+      self.assertEqual(search_dot_result[worldid], search_dot_sentinel)
+      self.assertEqual(decrement_result[worldid], decrement_sentinel)
+      np.testing.assert_array_equal(hfactor_result[worldid], hfactor_initial[worldid])
+
   def test_incremental_vs_full_hessian(self):
     """Tests that incremental Hessian updates produce same result as full recomputation."""
     total_any_changes = False

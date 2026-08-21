@@ -2963,10 +2963,10 @@ def _cholesky_factorize_solve_blocked(tile_size: int, matrix_size: int):
 
 
 @cache_kernel
-def _update_gradient_cholesky_blocked_skip_unchanged(
+def _update_gradient_cholesky_blocked_factorize_changed(
   tile_size: int, matrix_size: int, vector_size: int, skip_noflip: bool = False
 ):
-  """Blocked Cholesky that skips factorization when no constraints changed."""
+  """Factorize and solve worlds whose quadratic constraint state changed."""
   SKIP_NOFLIP = skip_noflip
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False, module_options={"enable_mathdx_gemm": False})
@@ -2995,21 +2995,64 @@ def _update_gradient_cholesky_blocked_skip_unchanged(
       if state_changed_count_in[worldid] == 0:
         return
 
+    if quad_changed_count_in[worldid] <= 0:
+      return
+
+    sums = wp.static(create_blocked_cholesky_augmented_factorize_solve_newton_func(TILE_SIZE, matrix_size, vector_size))(
+      ctx_h_in[worldid],
+      ctx_grad_in[worldid],
+      matrix_size,
+      ctx_hfactor[worldid],
+      ctx_search_out[worldid],
+    )
+
+    ctx_search_dot_out[worldid] = sums[0]
+    ctx_newton_decrement_out[worldid] = sums[1]
+
+  return kernel
+
+
+@cache_kernel
+def _update_gradient_cholesky_blocked_solve_unchanged(
+  tile_size: int, matrix_size: int, vector_size: int, skip_noflip: bool = False
+):
+  """Solve worlds whose constraint state changed without changing the Hessian."""
+  SKIP_NOFLIP = skip_noflip
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False, module_options={"enable_mathdx_gemm": False})
+  def kernel(
+    # In:
+    ctx_done_in: wp.array[bool],
+    ctx_grad_in: wp.array3d[float],
+    quad_changed_count_in: wp.array[int],
+    state_changed_count_in: wp.array[int],
+    ctx_hfactor: wp.array3d[float],
+    # Out:
+    ctx_search_out: wp.array3d[float],
+    ctx_search_dot_out: wp.array[float],
+    ctx_newton_decrement_out: wp.array[float],
+  ):
+    worldid = wp.tid()
+    TILE_SIZE = wp.static(tile_size)
+
+    if ctx_done_in[worldid]:
+      return
+
+    # The linesearch is invariant to direction scale, so an unchanged ray can
+    # keep its previous search direction.
+    if wp.static(SKIP_NOFLIP):
+      if state_changed_count_in[worldid] == 0:
+        return
+
     if quad_changed_count_in[worldid] > 0:
-      sums = wp.static(create_blocked_cholesky_augmented_factorize_solve_newton_func(TILE_SIZE, matrix_size, vector_size))(
-        ctx_h_in[worldid],
-        ctx_grad_in[worldid],
-        matrix_size,
-        ctx_hfactor[worldid],
-        ctx_search_out[worldid],
-      )
-    else:
-      sums = wp.static(create_blocked_cholesky_solve_newton_func(TILE_SIZE, matrix_size, vector_size))(
-        ctx_hfactor[worldid],
-        ctx_grad_in[worldid],
-        matrix_size,
-        ctx_search_out[worldid],
-      )
+      return
+
+    sums = wp.static(create_blocked_cholesky_solve_newton_func(TILE_SIZE, matrix_size, vector_size))(
+      ctx_hfactor[worldid],
+      ctx_grad_in[worldid],
+      matrix_size,
+      ctx_search_out[worldid],
+    )
 
     ctx_search_dot_out[worldid] = sums[0]
     ctx_newton_decrement_out[worldid] = sums[1]
@@ -3053,19 +3096,39 @@ def _cholesky_factorize_solve(
     )
 
     if skip_unchanged:
+      grad = ctx.grad.reshape(shape=(d.nworld, ctx.grad.shape[1], 1))
+      search = ctx.search.reshape(shape=(d.nworld, m.nv, 1))
+      state_changed_count = ctx.state_changed_count if skip_noflip else ctx.quad_changed_count
       wp.launch_tiled(
-        _update_gradient_cholesky_blocked_skip_unchanged(types.TILE_SIZE_JTDAJ_DENSE, m.nv_pad, m.nv, skip_noflip),
+        _update_gradient_cholesky_blocked_factorize_changed(types.TILE_SIZE_JTDAJ_DENSE, m.nv_pad, m.nv, skip_noflip),
         dim=d.nworld,
         inputs=[
           ctx.done,
-          ctx.grad.reshape(shape=(d.nworld, ctx.grad.shape[1], 1)),
+          grad,
           ctx.h,
           ctx.quad_changed_count,
-          ctx.state_changed_count if skip_noflip else ctx.quad_changed_count,
+          state_changed_count,
           ctx.hfactor,
         ],
         outputs=[
-          ctx.search.reshape(shape=(d.nworld, m.nv, 1)),
+          search,
+          ctx.search_dot,
+          ctx.newton_decrement,
+        ],
+        block_dim=m.block_dim.update_gradient_cholesky_blocked,
+      )
+      wp.launch_tiled(
+        _update_gradient_cholesky_blocked_solve_unchanged(types.TILE_SIZE_JTDAJ_DENSE, m.nv_pad, m.nv, skip_noflip),
+        dim=d.nworld,
+        inputs=[
+          ctx.done,
+          grad,
+          ctx.quad_changed_count,
+          state_changed_count,
+          ctx.hfactor,
+        ],
+        outputs=[
+          search,
           ctx.search_dot,
           ctx.newton_decrement,
         ],
