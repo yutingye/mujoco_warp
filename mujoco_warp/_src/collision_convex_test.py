@@ -35,6 +35,7 @@ from mujoco_warp._src import collision_gjk
 from mujoco_warp._src import constraint_allocation
 from mujoco_warp._src.types import ConvexCcdLaunchConfig
 from mujoco_warp._src.types import GeomType
+from mujoco_warp._src.types import OverflowType
 
 _CUBE_MESH = """
 <asset>
@@ -150,6 +151,197 @@ def _forward_snapshot(data):
 
 
 class ConvexCcdLaunchTest(parameterized.TestCase):
+  def _role_queue_snapshot(self, geom_type, collision_pair, collision_worldid, ncollision, queue_capacity):
+    with wp.ScopedDevice("cpu"):
+      nccd = wp.zeros(collision_convex._CCD_PAIR_TYPE_COUNT + collision_convex._CCD_ROLE_COUNT, dtype=int)
+      box_mesh_collisionid = wp.full(queue_capacity, -1, dtype=int)
+      mesh_mesh_collisionid = wp.full(queue_capacity, -1, dtype=int)
+      overflow = wp.zeros(max(collision_worldid) + 1 if collision_worldid else 1, dtype=int)
+      collision_pair = np.asarray(collision_pair, dtype=np.int32)
+      if collision_pair.size == 0:
+        collision_pair = np.full((1, 2), -1, dtype=np.int32)
+      collision_worldid = np.asarray(collision_worldid or [0], dtype=np.int32)
+      kernel = collision_convex.ccd_role_queue_kernel_builder(64, 8, False)
+      wp.launch(
+        kernel,
+        dim=max(1, ncollision),
+        block_dim=64,
+        inputs=[
+          wp.array(np.asarray(geom_type, dtype=np.int32), dtype=int),
+          wp.array(np.asarray([ncollision], dtype=np.int32), dtype=int),
+          queue_capacity,
+          max(1, ncollision),
+          wp.array(collision_pair, dtype=wp.vec2i),
+          wp.array(collision_worldid, dtype=int),
+        ],
+        outputs=[overflow, nccd, box_mesh_collisionid, mesh_mesh_collisionid],
+      )
+      return (
+        nccd.numpy()[collision_convex._CCD_ROLE_COUNT_OFFSET :],
+        box_mesh_collisionid.numpy(),
+        mesh_mesh_collisionid.numpy(),
+        overflow.numpy(),
+      )
+
+  def test_role_queue_classifies_interleaved_candidates_by_original_id(self):
+    role_count, box_mesh, mesh_mesh, overflow = self._role_queue_snapshot(
+      [GeomType.BOX.value, GeomType.MESH.value, GeomType.SPHERE.value, GeomType.BOX.value, GeomType.MESH.value],
+      [(2, 3), (0, 1), (1, 4), (3, 4), (0, 3)],
+      [0, 0, 1, 1, 0],
+      ncollision=5,
+      queue_capacity=5,
+    )
+
+    np.testing.assert_array_equal(role_count, [2, 1])
+    np.testing.assert_array_equal(np.sort(box_mesh[:2]), [1, 3])
+    np.testing.assert_array_equal(mesh_mesh[:1], [2])
+    np.testing.assert_array_equal(overflow, [0, 0])
+
+  def test_role_queue_handles_zero_candidates(self):
+    role_count, box_mesh, mesh_mesh, overflow = self._role_queue_snapshot(
+      [GeomType.BOX.value, GeomType.MESH.value],
+      [],
+      [],
+      ncollision=0,
+      queue_capacity=2,
+    )
+
+    np.testing.assert_array_equal(role_count, [0, 0])
+    np.testing.assert_array_equal(box_mesh, [-1, -1])
+    np.testing.assert_array_equal(mesh_mesh, [-1, -1])
+    np.testing.assert_array_equal(overflow, [0])
+
+  def test_role_queue_accepts_exact_capacity(self):
+    role_count, box_mesh, mesh_mesh, overflow = self._role_queue_snapshot(
+      [GeomType.BOX.value, GeomType.MESH.value, GeomType.MESH.value],
+      [(0, 1), (1, 2), (0, 2), (1, 2)],
+      [0, 0, 0, 0],
+      ncollision=4,
+      queue_capacity=2,
+    )
+
+    np.testing.assert_array_equal(role_count, [2, 2])
+    np.testing.assert_array_equal(np.sort(box_mesh), [0, 2])
+    np.testing.assert_array_equal(np.sort(mesh_mesh), [1, 3])
+    np.testing.assert_array_equal(overflow, [0])
+
+  def test_role_queue_reports_overflow_without_overwriting_capacity(self):
+    role_count, box_mesh, mesh_mesh, overflow = self._role_queue_snapshot(
+      [GeomType.BOX.value, GeomType.MESH.value],
+      [(0, 1), (0, 1), (0, 1)],
+      [0, 1, 1],
+      ncollision=3,
+      queue_capacity=2,
+    )
+
+    np.testing.assert_array_equal(role_count, [3, 0])
+    np.testing.assert_array_equal(np.sort(box_mesh), [0, 1])
+    np.testing.assert_array_equal(mesh_mesh, [-1, -1])
+    np.testing.assert_array_equal(overflow, [0, int(OverflowType.CCD)])
+
+  def test_role_queue_launch_precedes_each_split_role_pipeline(self):
+    launch_keys = []
+    launch = wp.launch
+
+    def record_launch(*args, **kwargs):
+      kernel = kwargs.get("kernel", args[0] if args else None)
+      launch_keys.append(kernel.key)
+      return launch(*args, **kwargs)
+
+    with (
+      mock.patch.dict(
+        os.environ,
+        {
+          collision_convex.CCD_PHASE_SPLIT_ENV: "1",
+          collision_convex.MESH_EPA_WARP_COOPERATIVE_ENV: "0",
+        },
+      ),
+      mock.patch.object(wp, "launch", side_effect=record_launch),
+      wp.ScopedDevice("cpu"),
+    ):
+      _, _, model, data = test_data.fixture(xml=_SPLIT_BOTH_HOT_ROLES_FIXTURE)
+      mjwarp.collision(model, data)
+
+    split_launches = [
+      key
+      for key in launch_keys
+      if key
+      in (
+        "ccd_role_queue_kernel_builder__locals__ccd_role_queue",
+        "ccd_split_kernel_builder__locals__ccd_gjk_producer",
+        "ccd_split_kernel_builder__locals__ccd_epa_consumer",
+        "ccd_split_kernel_builder__locals__ccd_contact_writer",
+      )
+    ]
+    self.assertEqual(
+      split_launches,
+      [
+        "ccd_role_queue_kernel_builder__locals__ccd_role_queue",
+        "ccd_split_kernel_builder__locals__ccd_gjk_producer",
+        "ccd_split_kernel_builder__locals__ccd_epa_consumer",
+        "ccd_split_kernel_builder__locals__ccd_contact_writer",
+        "ccd_split_kernel_builder__locals__ccd_gjk_producer",
+        "ccd_split_kernel_builder__locals__ccd_epa_consumer",
+        "ccd_split_kernel_builder__locals__ccd_contact_writer",
+      ],
+    )
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "Skipping test that requires GPU.")
+  def test_role_queue_counts_reset_across_cuda_graph_replays(self):
+    geom_type = wp.array(
+      np.asarray(
+        [
+          GeomType.BOX.value,
+          GeomType.MESH.value,
+          GeomType.SPHERE.value,
+        ],
+        dtype=np.int32,
+      ),
+      dtype=int,
+    )
+    collision_pair = wp.array(
+      np.asarray([(0, 1), (1, 1), (2, 0)], dtype=np.int32),
+      dtype=wp.vec2i,
+    )
+    collision_worldid = wp.zeros(3, dtype=int)
+    ncollision = wp.array(np.asarray([3], dtype=np.int32), dtype=int)
+    nccd = wp.empty(
+      collision_convex._CCD_PAIR_TYPE_COUNT
+      + collision_convex._CCD_ROLE_COUNT,
+      dtype=int,
+    )
+    box_mesh_collisionid = wp.full(3, -1, dtype=int)
+    mesh_mesh_collisionid = wp.full(3, -1, dtype=int)
+    overflow = wp.zeros(1, dtype=int)
+    kernel = collision_convex.ccd_role_queue_kernel_builder(64, 8, False)
+
+    with wp.ScopedCapture() as capture:
+      nccd.zero_()
+      wp.launch(
+        kernel,
+        dim=3,
+        block_dim=64,
+        inputs=[
+          geom_type,
+          ncollision,
+          3,
+          3,
+          collision_pair,
+          collision_worldid,
+        ],
+        outputs=[overflow, nccd, box_mesh_collisionid, mesh_mesh_collisionid],
+      )
+
+    def replay_count(count: int) -> np.ndarray:
+      ncollision.assign(np.asarray([count], dtype=np.int32))
+      wp.capture_launch(capture.graph)
+      return nccd.numpy()[collision_convex._CCD_ROLE_COUNT_OFFSET :]
+
+    np.testing.assert_array_equal(replay_count(3), [1, 1])
+    np.testing.assert_array_equal(replay_count(1), [1, 0])
+    np.testing.assert_array_equal(replay_count(0), [0, 0])
+    np.testing.assert_array_equal(replay_count(3), [1, 1])
+
   def test_phase_split_kernels_use_lean_launches(self):
     kernels = collision_convex.ccd_split_kernel_builder(
       GeomType.BOX.value,
@@ -585,7 +777,7 @@ class ConvexCcdLaunchTest(parameterized.TestCase):
 
   @parameterized.named_parameters(("scalar", False), ("cooperative_mesh_epa", True))
   @absltest.skipIf(not wp.get_device().is_cuda, "Skipping test that requires GPU.")
-  def test_phase_split_replays_from_cuda_graph_with_both_hot_roles(self, cooperative_mesh_epa):
+  def test_phase_split_role_queues_reset_across_cuda_graph_replays(self, cooperative_mesh_epa):
     with mock.patch.dict(
       os.environ,
       {
@@ -602,10 +794,19 @@ class ConvexCcdLaunchTest(parameterized.TestCase):
       wp.capture_launch(capture.graph)
       first = _contact_snapshot(data)
 
+      # Replay the same graph while the hot-role population falls from both
+      # roles to one and then zero. Stale captured role counts would replay old
+      # queue entries and leave contacts in either of the next two snapshots.
       initial_qpos = data.qpos.numpy().copy()
-      separated_qpos = initial_qpos.copy()
-      for joint_id in (1, 2):
-        separated_qpos[0, mujoco_model.jnt_qposadr[joint_id]] += 10.0 * joint_id
+      one_role_qpos = initial_qpos.copy()
+      one_role_qpos[0, mujoco_model.jnt_qposadr[2]] += 20.0
+      wp.copy(data.qpos, wp.array(one_role_qpos, dtype=data.qpos.dtype, device=data.qpos.device))
+      mjwarp.fwd_kinematics(model, data)
+      wp.capture_launch(capture.graph)
+      one_role = _contact_snapshot(data)
+
+      separated_qpos = one_role_qpos.copy()
+      separated_qpos[0, mujoco_model.jnt_qposadr[1]] += 10.0
       wp.copy(data.qpos, wp.array(separated_qpos, dtype=data.qpos.dtype, device=data.qpos.device))
       mjwarp.fwd_kinematics(model, data)
       wp.capture_launch(capture.graph)
@@ -617,6 +818,11 @@ class ConvexCcdLaunchTest(parameterized.TestCase):
       restored = _contact_snapshot(data)
 
     self.assertGreater(first["ncon"], 0)
+    self.assertEqual(first["ncollision"], 3)
+    self.assertGreater(one_role["ncon"], 0)
+    self.assertEqual(one_role["ncollision"], 1)
+    self.assertLess(one_role["ncon"], first["ncon"])
+    self.assertEqual(separated["ncollision"], 0)
     self.assertEqual(separated["ncon"], 0)
     _assert_contact_snapshots_equal(self, restored, first)
 

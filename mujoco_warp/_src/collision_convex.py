@@ -723,6 +723,11 @@ MESH_EPA_WARP_COOPERATIVE_ENV = "MUJOCO_WARP_EXPERIMENTAL_MESH_EPA_WARP_COOPERAT
 _CCD_PHASE_SPLIT_BLOCK_DIM = 64
 _CCD_PHASE_SPLIT_MIN_BLOCKS_PER_SM = 8
 _CCD_PHASE_SPLIT_PRODUCER_MIN_BLOCKS_PER_SM = 9
+_CCD_PAIR_TYPE_COUNT = len(GeomType) * (len(GeomType) + 1) // 2
+_CCD_ROLE_BOX_MESH = 0
+_CCD_ROLE_MESH_MESH = 1
+_CCD_ROLE_COUNT = 2
+_CCD_ROLE_COUNT_OFFSET = _CCD_PAIR_TYPE_COUNT
 _MESH_EPA_WARP_BLOCK_DIM = 64
 _MESH_EPA_SUBWARP_WIDTH = 4
 _MESH_EPA_WARP_MIN_BLOCKS_PER_SM = 9
@@ -794,6 +799,59 @@ class CcdSplitPhaseResult:
   dist: float
   witness1: wp.vec3
   witness2: wp.vec3
+
+
+@cache_kernel
+def ccd_role_queue_kernel_builder(
+  block_dim: int,
+  min_blocks_per_sm: int,
+  warn_overflow: bool,
+):
+  """Build one classifier that compacts both profiled split-CCD roles."""
+  ConvexCcdLaunchConfig(min_blocks_per_sm=min_blocks_per_sm).validate(block_dim)
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False, launch_bounds=(block_dim, min_blocks_per_sm))
+  def ccd_role_queue(
+    # Model:
+    geom_type: wp.array[int],
+    # Data in:
+    ncollision_in: wp.array[int],
+    # In:
+    queue_capacity_in: int,
+    grid_stride_in: int,
+    collision_pair_in: wp.array[wp.vec2i],
+    collision_worldid_in: wp.array[int],
+    # Data out:
+    overflow_out: wp.array[int],
+    # Out:
+    nccd_out: wp.array[int],
+    box_mesh_collisionid_out: wp.array[int],
+    mesh_mesh_collisionid_out: wp.array[int],
+  ):
+    wp.static(min_blocks_per_sm)
+    tid = wp.tid()
+    candidate_count = wp.min(ncollision_in[0], collision_pair_in.shape[0])
+    for collisionid in range(tid, candidate_count, grid_stride_in):
+      geoms = collision_pair_in[collisionid]
+      geomtype1 = geom_type[geoms[0]]
+      geomtype2 = geom_type[geoms[1]]
+      queueid = int(-1)
+      if geomtype1 == GeomType.BOX and geomtype2 == GeomType.MESH:
+        queueid = wp.atomic_add(nccd_out, _CCD_ROLE_COUNT_OFFSET + _CCD_ROLE_BOX_MESH, 1)
+        if queueid < queue_capacity_in:
+          box_mesh_collisionid_out[queueid] = collisionid
+      elif geomtype1 == GeomType.MESH and geomtype2 == GeomType.MESH:
+        queueid = wp.atomic_add(nccd_out, _CCD_ROLE_COUNT_OFFSET + _CCD_ROLE_MESH_MESH, 1)
+        if queueid < queue_capacity_in:
+          mesh_mesh_collisionid_out[queueid] = collisionid
+
+      if queueid >= queue_capacity_in:
+        if wp.static(warn_overflow):
+          if queueid == queue_capacity_in:
+            wp.printf("CCD role queue overflow - please increase naconmax above %u\n", queue_capacity_in)
+        wp.atomic_or(overflow_out, collision_worldid_in[collisionid], OverflowType.CCD)
+
+  return ccd_role_queue
 
 
 @cache_kernel
@@ -1242,6 +1300,12 @@ def ccd_split_kernel_builder(
   skip_light_mesh_epa_queue: bool = False,
 ):
   """Build separate GJK, EPA, and contact kernels for profiled convex roles."""
+  if geomtype1 == GeomType.BOX and geomtype2 == GeomType.MESH:
+    role_index = _CCD_ROLE_BOX_MESH
+  elif geomtype1 == GeomType.MESH and geomtype2 == GeomType.MESH:
+    role_index = _CCD_ROLE_MESH_MESH
+  else:
+    raise ValueError("split CCD kernels are only supported for BOX-MESH and MESH-MESH roles")
   ConvexCcdLaunchConfig(min_blocks_per_sm=min_blocks_per_sm).validate(block_dim)
   if producer_min_blocks_per_sm == 0:
     producer_min_blocks_per_sm = min_blocks_per_sm
@@ -1407,7 +1471,6 @@ def ccd_split_kernel_builder(
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False, launch_bounds=(block_dim, producer_min_blocks_per_sm))
   def ccd_gjk_producer(
     opt_ccd_tolerance: wp.array[float],
-    geom_type: wp.array[int],
     geom_dataid: wp.array2d[int],
     geom_size: wp.array2d[wp.vec3],
     geom_margin: wp.array2d[float],
@@ -1431,8 +1494,8 @@ def ccd_split_kernel_builder(
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xmat_in: wp.array2d[wp.mat33],
     naccdmax_in: int,
-    ncollision_in: wp.array[int],
     grid_stride_in: int,
+    role_collisionid_in: wp.array[int],
     collision_pair_in: wp.array[wp.vec2i],
     collision_pairid_in: wp.array[wp.vec2i],
     collision_worldid_in: wp.array[int],
@@ -1444,12 +1507,12 @@ def ccd_split_kernel_builder(
   ):
     wp.static(producer_min_blocks_per_sm)
     tid = wp.tid()
-    for collisionid in range(tid, ncollision_in[0], grid_stride_in):
+    # The validated split envelope guarantees role queues and EPA scratch have
+    # the same capacity, so the existing naccdmax argument bounds both.
+    count = wp.min(nccd_in[_CCD_ROLE_COUNT_OFFSET + role_index], naccdmax_in)
+    for queueid in range(tid, count, grid_stride_in):
+      collisionid = role_collisionid_in[queueid]
       geoms = collision_pair_in[collisionid]
-      g1 = geoms[0]
-      g2 = geoms[1]
-      if geom_type[g1] != geomtype1 or geom_type[g2] != geomtype2:
-        continue
       worldid = collision_worldid_in[collisionid]
       pairid = collision_pairid_in[collisionid]
       margin, gap = contact_margin_gap(geom_margin, geom_gap, pair_margin, pair_gap, geoms, pairid[0], worldid)
@@ -1506,7 +1569,7 @@ def ccd_split_kernel_builder(
         if ccdid >= naccdmax_in:
           if wp.static(warn_overflow):
             wp.printf("CCD overflow - please increase naccdmax to %u\n", ccdid)
-          wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
+          wp.atomic_or(overflow_out, collision_worldid_in[collisionid], OverflowType.CCD)
           phase_result.status = 3
           phase_result_out[collisionid] = phase_result
           continue
@@ -2018,8 +2081,15 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
     nmaxpolygon = max(m.nmaxpolygon, minval)
     nmaxmeshdeg = max(m.nmaxmeshdeg, 3)
 
-  # ccd collider count
-  nccd = wp.zeros(len(GeomType) * (len(GeomType) + 1) // 2, dtype=int)
+  use_split_ccd = _ccd_phase_split_enabled()
+  use_mesh_epa_warp = _mesh_epa_warp_cooperative_enabled()
+
+  # Per-pair EPA counts. Split CCD appends two role counts to the same resettable
+  # allocation so GJK producers do not need another array argument.
+  nccd_size = _CCD_PAIR_TYPE_COUNT
+  if use_split_ccd and nboxmesh + nmeshmesh > 0:
+    nccd_size += _CCD_ROLE_COUNT
+  nccd = wp.zeros(nccd_size, dtype=int)
 
   # epa_vert: vertices in EPA polytope
   epa_vert = wp.empty(shape=(d.naccdmax, 10 + 2 * epa_iterations), dtype=wp.vec3)
@@ -2145,8 +2215,6 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
   # multiccd_face2: contact face
   multiccd_face2 = wp.empty(shape=(d.naccdmax, nmaxpolygon), dtype=wp.vec3)
 
-  use_split_ccd = _ccd_phase_split_enabled()
-  use_mesh_epa_warp = _mesh_epa_warp_cooperative_enabled()
   if use_mesh_epa_warp and not use_split_ccd:
     raise ValueError(f"{MESH_EPA_WARP_COOPERATIVE_ENV}=1 requires {CCD_PHASE_SPLIT_ENV}=1")
   if use_mesh_epa_warp and not d.ncollision.device.is_cuda:
@@ -2154,13 +2222,44 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
   split_epa_collisionid = None
   split_gjk_result = None
   split_phase_result = None
+  split_box_mesh_collisionid = None
+  split_mesh_mesh_collisionid = None
   if use_split_ccd and nboxmesh + nmeshmesh > 0:
     _validate_ccd_phase_split_envelope(m, d)
-    # The final writer traverses the original candidate order, while only penetrating pairs
-    # occupy the larger GJK queue. Buffers are reused by immediate same-stream role launches.
+    # Lightweight role queues retain original collision IDs. The final writer still traverses
+    # original candidate order, while only penetrating pairs occupy the larger GJK/EPA buffers.
+    # Those larger buffers are reused by immediate same-stream role launches.
     split_epa_collisionid = wp.empty(shape=d.naccdmax, dtype=int)
     split_gjk_result = wp.empty(shape=d.naccdmax, dtype=GJKResult)
     split_phase_result = wp.empty(shape=d.naconmax, dtype=CcdSplitPhaseResult)
+    split_box_mesh_collisionid = wp.empty(shape=d.naconmax, dtype=int)
+    split_mesh_mesh_collisionid = wp.empty(shape=d.naconmax, dtype=int)
+    role_queue_k = ccd_role_queue_kernel_builder(
+      m.block_dim.convex_ccd,
+      m.convex_ccd_launch.min_blocks_per_sm,
+      bool(m.opt.warn_overflow),
+    )
+    role_queue_grid = _ccd_grid_size(
+      role_queue_k,
+      d.naconmax,
+      d.ncollision.device,
+      m.block_dim.convex_ccd,
+      m.convex_ccd_launch,
+    )
+    wp.launch(
+      role_queue_k,
+      dim=role_queue_grid,
+      block_dim=m.block_dim.convex_ccd,
+      inputs=[
+        m.geom_type,
+        d.ncollision,
+        d.naconmax,
+        role_queue_grid,
+        ctx.collision_pair,
+        ctx.collision_worldid,
+      ],
+      outputs=[d.overflow, nccd, split_box_mesh_collisionid, split_mesh_mesh_collisionid],
+    )
 
   # Launch non-heightfield collision kernels (no hfield args, 78 args total)
   for geom_pair in collision_table:
@@ -2169,6 +2268,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
     count, geomgeomid = _pair_count(g1, g2)
     if g1 != GeomType.HFIELD and g2 != GeomType.HFIELD and count:
       if use_split_ccd and ((g1 == GeomType.BOX and g2 == GeomType.MESH) or (g1 == GeomType.MESH and g2 == GeomType.MESH)):
+        split_role_collisionid = split_box_mesh_collisionid if g1 == GeomType.BOX else split_mesh_mesh_collisionid
         use_mesh_epa_warp_role = use_mesh_epa_warp and g1 == GeomType.MESH and g2 == GeomType.MESH
         gjk_k, epa_k, contact_k = ccd_split_kernel_builder(
           g1,
@@ -2203,7 +2303,6 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           block_dim=m.block_dim.convex_ccd,
           inputs=[
             m.opt.ccd_tolerance,
-            m.geom_type,
             m.geom_dataid,
             m.geom_size,
             m.geom_margin,
@@ -2227,8 +2326,8 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
             d.geom_xpos,
             d.geom_xmat,
             d.naccdmax,
-            d.ncollision,
             ccd_grid,
+            split_role_collisionid,
             ctx.collision_pair,
             ctx.collision_pairid,
             ctx.collision_worldid,
